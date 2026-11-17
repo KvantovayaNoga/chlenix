@@ -930,9 +930,6 @@ const registerSchema = z.object({
   email: z.string().email(),
   password: z.string().min(6),
   fullName: z.string().min(2),
-  // Опционально: заявка на вступление в существующую организацию
-  // (чекбокс «Присоединиться к существующей организации» на форме регистрации).
-  joinOrganizationId: z.string().uuid().optional().nullable(),
 });
 
 async function getUserOrgIds(userId: string): Promise<string[]> {
@@ -1106,13 +1103,19 @@ app.post('/api/auth/login', async (c) => {
   return c.json({ token, user: await withUserOrgs(user) });
 });
 
+// Регистрация: учётная запись создаётся сразу АКТИВНОЙ, без заявок и
+// подтверждений администратором. Первый пользователь — администратор системы,
+// остальные — «Пользователь» (viewer) БЕЗ организации. Организацию такой
+// пользователь выбирает сам после входа: раздел «Организация» → заявка на
+// вступление (POST /api/join-requests), которую одобряет администратор или
+// специалист по кадрам.
 app.post('/api/auth/register', async (c) => {
   const parsed = registerSchema.safeParse(await c.req.json().catch(() => null));
   if (!parsed.success) {
     return c.json({ error: 'Некорректные данные' }, 400);
   }
 
-  const { email, password, fullName, joinOrganizationId } = parsed.data;
+  const { email, password, fullName } = parsed.data;
 
   const existingUser = await prisma.user.findUnique({ where: { email } });
   if (existingUser) {
@@ -1123,58 +1126,11 @@ app.post('/api/auth/register', async (c) => {
   const userCount = await prisma.user.count();
   const role = userCount === 0 ? 'admin' : 'viewer';
 
-  // Заявка на вступление: проверяем, что организация существует.
-  let joinOrg: { id: string; shortName: string | null; name: string } | null = null;
-  if (joinOrganizationId) {
-    joinOrg = await prisma.organization.findUnique({
-      where: { id: joinOrganizationId },
-      select: { id: true, shortName: true, name: true },
-    });
-    if (!joinOrg) {
-      return c.json({ error: 'Выбранная организация не найдена' }, 400);
-    }
-  }
-
   const passwordHash = await bcrypt.hash(password, 12);
 
-  // Учётная запись создаётся НЕактивной: пока заявка не одобрена
-  // администратором системы, вход в систему невозможен (login/authMiddleware
-  // отклоняют isActive=false). Первый пользователь (администратор) — активен сразу.
   const user = await prisma.user.create({
-    data: { email, password: passwordHash, fullName, role, isActive: role === 'admin' },
+    data: { email, password: passwordHash, fullName, role, isActive: true },
   });
-
-  let pendingJoinOrg: { id: string; shortName: string | null; name: string } | null = null;
-
-  if (role === 'admin') {
-    // Первый пользователь — администратор системы: вход разрешён сразу,
-    // организацию он создаст сам после входа. Заявка не нужна.
-    pendingJoinOrg = null;
-  } else if (joinOrg) {
-    // Заявка на вступление в существующую организацию.
-    pendingJoinOrg = joinOrg;
-    await prisma.joinRequest.create({
-      data: { applicantId: user.id, organizationId: joinOrg.id },
-    });
-  } else {
-    // Регистрация без выбора организации: создаём заявку «на доступ в систему»
-    // (привязываем к первой организации системы, если она существует).
-    // Пока администратор не одобрит заявку — пользователь в систему не входит.
-    pendingJoinOrg = await prisma.organization.findFirst({
-      orderBy: { createdAt: 'asc' },
-      select: { id: true, shortName: true, name: true },
-    });
-    if (pendingJoinOrg) {
-      await prisma.joinRequest.create({
-        data: { applicantId: user.id, organizationId: pendingJoinOrg.id },
-      });
-    }
-    // Если организаций в системе ещё нет — оставляем учётную запись активной,
-    // иначе никто не сможет войти и одобрить заявку (нет администратора).
-    if (!pendingJoinOrg) {
-      await prisma.user.update({ where: { id: user.id }, data: { isActive: true } });
-    }
-  }
 
   await createHistoryEntry('user', user.id, fullName);
   await writeAudit(
@@ -1183,27 +1139,14 @@ app.post('/api/auth/register', async (c) => {
     'user',
     user.id,
     fullName,
-    pendingJoinOrg
-      ? `Зарегистрирован новый пользователь, создана заявка на доступ в организацию «${pendingJoinOrg.shortName || pendingJoinOrg.name}»`
-      : 'Зарегистрирован новый пользователь',
+    'Зарегистрирован новый пользователь',
   );
-
-  // Пользователь со статусом заявки НЕ получает токен — в систему он не входит
-  // до одобрения администратором (категория «Администрирование»).
-  if (pendingJoinOrg) {
-    return c.json({
-      token: null,
-      user: null,
-      joinRequest: { status: 'pending', organization: pendingJoinOrg.shortName || pendingJoinOrg.name },
-    });
-  }
 
   const token = await issueToken(user);
 
   return c.json({
     token,
-    user: publicUser(user),
-    joinRequest: null,
+    user: await withUserOrgs(user),
   });
 });
 
