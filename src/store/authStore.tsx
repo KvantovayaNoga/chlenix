@@ -25,7 +25,7 @@ interface AuthState {
 
   bootstrap: () => Promise<void>;
   login: (email: string, password: string) => Promise<{ success: boolean; error?: string }>;
-  register: (email: string, password: string, fullName: string, joinOrganizationId?: string | null) => Promise<{ success: boolean; error?: string; pendingJoin?: boolean; pendingJoinOrganization?: string }>;
+  register: (email: string, password: string, fullName: string) => Promise<{ success: boolean; error?: string }>;
   logout: () => void;
   refreshUsers: () => Promise<void>;
   addUser: (data: { email: string; password: string; fullName: string; role: UserRole; isActive?: boolean; organizationId?: string | null }) => Promise<{ success: boolean; error?: string }>;
@@ -212,27 +212,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  // joinOrganizationId — чекбокс «Присоединиться к существующей организации»:
-  // бэкенд создаёт заявку (JoinRequest), доступ к организации появится только
-  // после одобрения администратором системы (pendingJoin === true).
-  const register = useCallback(async (email: string, password: string, fullName: string, joinOrganizationId?: string | null) => {
+  const register = useCallback(async (email: string, password: string, fullName: string) => {
     try {
-      const res = await api.post<{ token: string; user: User; joinRequest: { status: string; organization: string } | null }>(
+      const res = await api.post<{ token: string; user: User }>(
         '/auth/register',
-        { email, password, fullName, joinOrganizationId: joinOrganizationId ?? null },
+        { email, password, fullName },
       );
-      // Регистрация НЕ входит в систему: бэкенд создаёт заявку на доступ,
-      // учётная запись неактивна до одобрения администратором системы.
-      // Токен не сохраняем — показываем экран ожидания (pendingJoin === true).
-      if (res.joinRequest) {
-        setInitialized(true);
-        return { success: true, pendingJoin: true, pendingJoinOrganization: res.joinRequest.organization };
-      }
       setToken(res.token);
       syncThemeFromProfile(res.user.theme);
       setCurrentUser(res.user);
       setInitialized(true);
-      return { success: true, pendingJoin: false };
+      return { success: true };
     } catch (e) {
       return { success: false, error: e instanceof ApiError ? e.message : 'Сервер недоступен' };
     }

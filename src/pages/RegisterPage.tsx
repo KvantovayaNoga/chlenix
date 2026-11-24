@@ -1,13 +1,20 @@
+// ============================================================
+// Страница регистрации.
+// Упрощённая схема (решение от 2026-11): на форме регистрации НЕТ
+// опций «Присоединиться к существующей организации» и «Создать
+// организацию после регистрации», нет и ожидания подтверждения
+// администратором. Аккаунт создаётся сразу активным:
+// - первый пользователь системы становится администратором;
+// - остальные регистрируются как «Пользователь» БЕЗ организации.
+// Организацию пользователь выбирает сам после входа: раздел
+// «Организация» → заявка на вступление, которую одобряет
+// администратор или кадровый специалист («Администрирование»).
+// ============================================================
 import { useEffect, useState } from 'react';
 import { Link, useNavigate } from '../router';
 import { useAuthStore } from '../store/authStore';
 import { api } from '../api/client';
-import { Building2, UserPlus, Eye, EyeOff, ArrowRight, ShieldCheck, Clock, Users2 } from 'lucide-react';
-
-interface PublicOrg {
-  id: string;
-  shortName: string;
-}
+import { Building2, UserPlus, Eye, EyeOff, ArrowRight, ShieldCheck } from 'lucide-react';
 
 export function RegisterPage() {
   const [formData, setFormData] = useState({
@@ -15,32 +22,19 @@ export function RegisterPage() {
     email: '',
     password: '',
     confirmPassword: '',
-    createOrganization: false,
   });
-  // Чекбоксы «Присоединиться…» (слева) и «Создать организацию…» (справа) —
-  // взаимоисключающие: выбор одного снимает другой. По умолчанию выбрана
-  // опция «Присоединиться к организации» (если в системе есть организации).
-  const [joinMode, setJoinMode] = useState(true);
-  const [selectedOrgId, setSelectedOrgId] = useState<string | null>(null);
-  const [publicOrgs, setPublicOrgs] = useState<PublicOrg[]>([]);
   // Есть ли в системе активный администратор (из публичного эндпоинта):
-  // если нет — регистрируется первый пользователь (будущий админ),
-  // он входит сразу; все остальные — только через заявку на доступ.
+  // если нет — регистрируется первый пользователь (будущий админ).
   const [hasAdmin, setHasAdmin] = useState(true);
+  // Есть ли в системе организации — нужно только для подсказки первому
+  // пользователю (остальные сами подадут заявку после входа).
+  const [hasOrgs, setHasOrgs] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
-  const [pendingJoin, setPendingJoin] = useState<{ organization: string } | null>(null);
   const { register } = useAuthStore();
   // Первый пользователь — тот, после кого в системе ещё нет активного
-  // администратора (проверка на бэкенде: userCount === 0). Список /users
-  // недоступен без авторизации, поэтому опираемся на флаг hasAdmin из
-  // публичного эндпоинта и на отсутствие организаций.
-  const isFirstUser = !hasAdmin && publicOrgs.length === 0;
-  // Выбор режима регистрации («Присоединиться» / «Создать») показываем только
-  // когда в системе уже есть организации и это не первый пользователь.
-  // Если организаций нет — пользователь после первого входа сам создаст
-  // организацию, без навязывания выбора и редиректа на её создание.
-  const showModeSelection = !isFirstUser && publicOrgs.length > 0;
+  // администратора (проверка на бэкенде: userCount === 0).
+  const isFirstUser = !hasAdmin;
   const navigate = useNavigate();
 
   // Публичный эндпоинт GET /api/public/organizations отдаёт список организаций
@@ -48,26 +42,15 @@ export function RegisterPage() {
   useEffect(() => {
     void (async () => {
       try {
-        const res = await api.get<{ organizations: PublicOrg[]; hasAdmin: boolean }>('/public/organizations');
-        setPublicOrgs(res.organizations ?? []);
+        const res = await api.get<{ organizations: { id: string; shortName: string }[]; hasAdmin: boolean }>('/public/organizations');
+        setHasOrgs((res.organizations ?? []).length > 0);
         setHasAdmin(!!res.hasAdmin);
-        // Если организаций в системе нет — выбор «Присоединиться»/«Создать»
-        // не показываем: пользователь после первого входа сам создаст
-        // организацию, сразу на её создание редиректить не нужно.
-        if ((res.organizations ?? []).length === 0) setJoinMode(false);
       } catch {
-        setJoinMode(false);
-        setError('Не удалось загрузить список организаций. Попробуйте позже.');
+        setError('Не удалось загрузить данные системы. Попробуйте позже.');
       }
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-
-  useEffect(() => {
-    // Первый пользователь — администратор системы: присоединяться не к чему,
-    // режим «Присоединиться» снимаем автоматически.
-    if (isFirstUser) setJoinMode(false);
-  }, [isFirstUser]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -83,60 +66,18 @@ export function RegisterPage() {
       return;
     }
 
-    if (joinMode && publicOrgs.length > 0 && !selectedOrgId) {
-      setError('Выберите организацию, к которой хотите присоединиться');
-      return;
-    }
-
-    const result = await register(formData.email, formData.password, formData.fullName, joinMode ? selectedOrgId : null);
+    const result = await register(formData.email, formData.password, formData.fullName);
     if (!result.success) {
       setError(result.error || 'Ошибка регистрации');
       return;
     }
-    if (result.pendingJoin) {
-      // Аккаунт создан, заявка на доступ отправлена администратору системы.
-      // Пользователь НЕ авторизован до одобрения заявки — экран ожидания.
-      const org = publicOrgs.find((o) => o.id === selectedOrgId);
-      setPendingJoin({ organization: result.pendingJoinOrganization ?? org?.shortName ?? 'организации' });
-      return;
-    }
-    // Первый пользователь (администратор системы): вход выполнен сразу.
+    // Регистрация сразу выполняет вход в систему.
     navigate('/dashboard');
   };
 
   const handleChange = (field: string, value: string) => {
     setFormData((prev) => ({ ...prev, [field]: value }));
   };
-
-  // Экран ожидания одобрения заявки
-  if (pendingJoin) {
-    return (
-      <div className="min-h-screen bg-gradient-to-br from-slate-100 via-indigo-50 to-slate-100 dark:from-slate-900 dark:via-indigo-950 dark:to-slate-900 flex items-center justify-center p-4">
-        <div className="w-full max-w-md text-center">
-          <div className="inline-flex items-center justify-center w-16 h-16 bg-amber-500 rounded-2xl mb-4 shadow-xl shadow-amber-500/30">
-            <Clock className="w-8 h-8 text-white" />
-          </div>
-          <h1 className="text-2xl font-bold text-slate-900 dark:text-white mb-2">Заявка отправлена</h1>
-          <div className="bg-white dark:bg-gray-800 rounded-2xl shadow-2xl p-8 border border-gray-200 dark:border-gray-700 text-left">
-            <p className="text-gray-600 dark:text-gray-400 text-sm leading-relaxed">
-              Аккаунт создан. Доступ к организации{' '}
-              <span className="font-medium text-gray-800 dark:text-gray-200">«{pendingJoin.organization}»</span>{' '}
-              будет предоставлен после одобрения заявки администратором системы. Он же назначит вашу роль и права доступа.
-            </p>
-            <p className="text-gray-600 dark:text-gray-400 text-sm leading-relaxed mt-3">
-              После одобрения войдите в систему под своим email и паролем.
-            </p>
-            <button
-              onClick={() => navigate('/login')}
-              className="mt-6 w-full bg-indigo-600 text-white py-3 rounded-xl font-medium hover:bg-indigo-700 transition-all duration-200 flex items-center justify-center gap-2 shadow-lg shadow-indigo-600/30"
-            >
-              Перейти на страницу входа
-            </button>
-          </div>
-        </div>
-      </div>
-    );
-  }
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-slate-100 via-indigo-50 to-slate-100 dark:from-slate-900 dark:via-indigo-950 dark:to-slate-900 flex items-center justify-center p-4">
@@ -156,18 +97,18 @@ export function RegisterPage() {
           {isFirstUser && (
             <div className="mb-5 p-3 bg-indigo-900/30 border border-indigo-700/60 rounded-xl text-indigo-200 text-sm flex items-start gap-2">
               <ShieldCheck className="w-4 h-4 text-indigo-400 mt-0.5 flex-shrink-0" />
-              Вы первый пользователь в системе — после регистрации вы автоматически получите роль администратора организации.
+              Вы первый пользователь в системе — после регистрации вы автоматически получите роль администратора.
             </div>
           )}
           <p className="text-gray-600 dark:text-gray-400 text-sm mb-6 flex items-start gap-2">
             <ArrowRight className="w-4 h-4 text-indigo-400 mt-0.5 flex-shrink-0" />
-            {showModeSelection
-              ? 'Присоединитесь к существующей организации или создайте новую — карточку организации можно создать и позже.'
-              : isFirstUser
-                ? 'После входа в систему вы сможете создать свою организацию и начать учёт активов.'
-                : 'После регистрации будет создана заявка на доступ. Войти в систему можно только после её одобрения администратором.'}
+            {isFirstUser
+              ? hasOrgs
+                ? 'После входа вы сможете выбрать организацию из списка или создать новую.'
+                : 'После входа в систему вы сможете создать свою организацию и начать учёт активов.'
+              : 'Аккаунт создаётся сразу активным. После входа вы сможете подать заявку на вступление в организацию в разделе «Организация».'}
           </p>
-          
+
           {error && (
             <div className="mb-4 p-3 bg-red-50 dark:bg-red-900/30 border border-red-200 dark:border-red-800 rounded-lg text-red-600 dark:text-red-300 text-sm">
               {error}
@@ -247,92 +188,6 @@ export function RegisterPage() {
               <UserPlus className="w-5 h-5" />
               Зарегистрироваться
             </button>
-
-            {/* Чекбоксы режима: слева — присоединиться к существующей,
-                справа — создать организацию после регистрации (взаимоисключающие).
-                Показываются только если в системе есть организации. */}
-            {showModeSelection && (
-            <div className="grid grid-cols-2 gap-3 mt-4">
-              <label
-                className={`flex flex-col gap-1.5 p-3 border rounded-xl cursor-pointer transition-colors ${
-                  joinMode
-                    ? 'bg-indigo-900/30 border-indigo-600'
-                    : 'bg-gray-700/50 border-gray-600 hover:bg-gray-700'
-                }`}
-              >
-                <span className="flex items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={joinMode}
-                    onChange={(e) => {
-                      setJoinMode(e.target.checked);
-                      if (!e.target.checked) setSelectedOrgId(null);
-                      // Взаимоисключение: «присоединиться» отменяет «создать организацию»
-                      setFormData((prev) => ({ ...prev, createOrganization: e.target.checked ? false : true }));
-                    }}
-                    className="w-4 h-4 accent-indigo-500"
-                  />
-                  <span className="flex items-center gap-1.5 text-sm font-medium text-gray-200">
-                    <Users2 className="w-4 h-4 text-indigo-400" />
-                    Присоединиться к существующей организации
-                  </span>
-                </span>
-                <span className="text-xs text-gray-400">
-                  Заявка на вступление будет отправлена администратору системы.
-                </span>
-              </label>
-
-              <label
-                className={`flex flex-col gap-1.5 p-3 border rounded-xl transition-colors ${formData.createOrganization && !isFirstUser ? 'cursor-pointer' : 'cursor-default opacity-60'} ${
-                  formData.createOrganization && !joinMode
-                    ? 'bg-indigo-900/30 border-indigo-600'
-                    : 'bg-gray-700/50 border-gray-600 hover:bg-gray-700'
-                }`}
-              >
-                <span className="flex items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={formData.createOrganization && !joinMode}
-                    disabled={joinMode || isFirstUser}
-                    onChange={(e) => setFormData((prev) => ({ ...prev, createOrganization: e.target.checked }))}
-                    className="w-4 h-4 accent-indigo-500"
-                  />
-                  <span className="flex items-center gap-1.5 text-sm font-medium text-gray-200">
-                    <Building2 className="w-4 h-4 text-indigo-400" />
-                    Создать организацию после регистрации
-                  </span>
-                </span>
-                <span className="text-xs text-gray-400">
-                  Карточку организации можно будет создать и позже — в разделе «Организация».
-                </span>
-              </label>
-            </div>
-            )}
-
-            {/* Список организаций для выбора (только краткие наименования) */}
-            {showModeSelection && joinMode && (
-              <div className="mt-3 p-3 bg-gray-700/50 border border-gray-600 rounded-xl">
-                <p className="text-xs font-medium text-gray-300 mb-2">Выберите организацию:</p>
-                <div className="max-h-40 overflow-y-auto space-y-1">
-                  {publicOrgs.map((org) => (
-                    <label
-                      key={org.id}
-                      className={`flex items-center gap-2 px-2 py-1.5 rounded-lg cursor-pointer transition-colors ${
-                        selectedOrgId === org.id ? 'bg-indigo-600/30 text-indigo-200' : 'hover:bg-gray-600/50 text-gray-300'
-                      }`}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={selectedOrgId === org.id}
-                        onChange={(e) => setSelectedOrgId(e.target.checked ? org.id : null)}
-                        className="w-4 h-4 accent-indigo-500"
-                      />
-                      <span className="text-sm">{org.shortName}</span>
-                    </label>
-                  ))}
-                </div>
-              </div>
-            )}
           </form>
 
           <div className="mt-6 text-center">

@@ -3881,7 +3881,9 @@ const joinRequestInclude = {
   approver: { select: { id: true, fullName: true } },
 } as const;
 
-app.get('/api/join-requests', authMiddleware, requireRole(['admin']), async (c) => {
+// Заявки на вступление в организацию: список видят администратор системы и
+// кадровый специалист (HR) — см. JOIN_APPROVE_ROLES ниже.
+app.get('/api/join-requests', authMiddleware, requireRole(['admin', 'hr_specialist']), async (c) => {
   const status = c.req.query('status'); // pending | approved | rejected (опционально)
   const where = ['pending', 'approved', 'rejected'].includes(status ?? '') ? { status: status as any } : {};
   const requests = await prisma.joinRequest.findMany({
@@ -3892,15 +3894,101 @@ app.get('/api/join-requests', authMiddleware, requireRole(['admin']), async (c) 
   return c.json(requests.map(publicJoinRequest));
 });
 
+// Свои заявки текущего пользователя (все статусы) — для раздела «Организация».
+// ВАЖНО: маршрут объявлен ДО DELETE /api/join-requests/:id — Hono сопоставляет
+// маршруты в порядке объявления, иначе «mine» воспринимался бы как :id.
+app.get('/api/join-requests/mine', authMiddleware, async (c) => {
+  const me = c.get('user');
+  const requests = await prisma.joinRequest.findMany({
+    where: { applicantId: me.userId },
+    orderBy: { createdAt: 'desc' },
+    include: joinRequestInclude,
+  });
+  return c.json(requests.map(publicJoinRequest));
+});
+
+// Заявка на вступление от текущего пользователя (раздел «Организация»):
+// пользователь без организации выбирает организацию из списка и отправляет
+// заявку. Одобрять её могут администратор системы и кадровый специалист
+// (категория «Администрирование»). Повторные заявки в ту же организацию
+// не создаются; вход в систему при этом остаётся доступным — заявка
+// влияет только на привязку к организации.
+app.post('/api/join-requests', authMiddleware, async (c) => {
+  const me = c.get('user');
+  const parsed = z
+    .object({ organizationId: z.string().uuid() })
+    .safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: 'Выберите организацию' }, 400);
+
+  const org = await prisma.organization.findUnique({
+    where: { id: parsed.data.organizationId },
+    select: { id: true, name: true, shortName: true },
+  });
+  if (!org) return c.json({ error: 'Организация не найдена' }, 404);
+
+  // Пользователь уже состоит в этой организации — заявка не нужна
+  const existingMembership = await prisma.userOrganization.findFirst({
+    where: { userId: me.userId, organizationId: org.id },
+    select: { id: true },
+  });
+  if (existingMembership || me.organizationId === org.id) {
+    return c.json({ error: 'Вы уже состоите в этой организации' }, 409);
+  }
+
+  const existingPending = await prisma.joinRequest.findFirst({
+    where: { applicantId: me.userId, organizationId: org.id, status: 'pending' },
+    select: { id: true },
+  });
+  if (existingPending) {
+    return c.json({ error: 'Заявка в эту организацию уже отправлена. Ожидайте решения.' }, 409);
+  }
+
+  const request = await prisma.joinRequest.create({
+    data: { applicantId: me.userId, organizationId: org.id },
+    include: joinRequestInclude,
+  });
+
+  await writeAudit(
+    me, 'create', 'join_request', request.id, org.shortName || org.name,
+    `Отправлена заявка на вступление в организацию «${org.shortName || org.name}»`,
+    c.req.header('x-forwarded-for'),
+  );
+  return c.json(publicJoinRequest(request));
+});
+
+// Отмена собственной неподтверждённой заявки
+app.delete('/api/join-requests/:id', authMiddleware, async (c) => {
+  const me = c.get('user');
+  const request = await prisma.joinRequest.findUnique({ where: { id: c.req.param('id') } });
+  if (!request) return c.json({ error: 'Заявка не найдена' }, 404);
+  if (request.applicantId !== me.userId) return c.json({ error: 'Forbidden' }, 403);
+  if (request.status !== 'pending') return c.json({ error: 'Заявка уже обработана' }, 409);
+  await prisma.joinRequest.delete({ where: { id: request.id } });
+  return c.json({ ok: true });
+});
+
+// Заявки на вступление в организацию обрабатывают администратор системы и
+// специалист по кадрам (HR). Роли для назначения при приёме (синхронизировано
+// с ASSIGN_ROLES в UsersPage):
+// - hr_specialist назначает только «materially_responsible» или «viewer»;
+// - admin — любую роль из ALL_ROLES.
+const JOIN_APPROVE_ROLES: string[] = ['admin', 'hr_specialist'];
+const HR_ASSIGNABLE_JOIN_ROLES = ['materially_responsible', 'viewer'] as const;
+
 // Одобрение заявки: пользователь сразу привязывается к организации,
-// роль выдаёт администратор системы (по умолчанию — «Пользователь»).
-app.post('/api/join-requests/:id/approve', authMiddleware, requireRole(['admin']), async (c) => {
+// роль выдаёт администратор (любую) или кадровый специалист (МОЛ/пользователь).
+app.post('/api/join-requests/:id/approve', authMiddleware, requireRole(JOIN_APPROVE_ROLES), async (c) => {
   const me = c.get('user');
   const parsed = z
     .object({ role: z.enum(ASSIGNABLE_JOIN_ROLES).optional() })
     .safeParse(await c.req.json().catch(() => null));
   if (!parsed.success) return c.json({ error: 'Некорректные данные' }, 400);
   const newRole = parsed.data.role ?? 'viewer';
+
+  // Кадровый специалист не вправе выдавать повышенные роли
+  if (me.role !== 'admin' && !HR_ASSIGNABLE_JOIN_ROLES.includes(newRole as any)) {
+    return c.json({ error: 'Специалист по кадрам может назначить только роли «Материально ответственное лицо» или «Пользователь»' }, 403);
+  }
 
   const request = await prisma.joinRequest.findUnique({
     where: { id: c.req.param('id') },
@@ -3909,33 +3997,47 @@ app.post('/api/join-requests/:id/approve', authMiddleware, requireRole(['admin']
   if (!request) return c.json({ error: 'Заявка не найдена' }, 404);
   if (request.status !== 'pending') return c.json({ error: 'Заявка уже обработана' }, 409);
 
-  const [updated] = await prisma.$transaction([
-    // Одобрение заявки активирует учётную запись: до этого момента
-    // (регистрация) вход в систему был запрещён.
-    prisma.user.update({
-      where: { id: request.applicantId },
-      data: { organizationId: request.organizationId, role: newRole, isActive: true },
-    }),
-    prisma.joinRequest.update({
-      where: { id: request.id },
-      data: { status: 'approved', assignedRole: newRole, approverId: me.userId },
-      include: joinRequestInclude,
-    }),
-  ]);
-
-  // П.2: меняем роль/организацию у пользователя, который сейчас может быть
-  // в системе — переводим tokenVersion, чтобы его старый JWT перестал быть
-  // валидным; при следующем запросе он получит 401 и будет перезалогинен
-  // уже с актуальной ролью (без «внутренней ошибки сервера» на клиенте).
+  // Все изменения выполняются ОДНОЙ транзакцией: раньше они шли раздельными
+  // запросами, и при любом сбое (например, повторном клике «Одобрить») часть
+  // операций не применялась и клиент получал «Внутренняя ошибка сервера»,
+  // хотя после перезагрузки страницы всё выглядело применённым.
+  // Инкремент tokenVersion теперь внутри транзакции — это корректно инвалидирует
+  // старый JWT одобренного пользователя (он получит понятный 401 → перезалогин,
+  // а не необработанное исключение → 500).
+  let updated: any;
   try {
-    await prisma.user.update({
-      where: { id: updated.id },
-      data: { tokenVersion: { increment: 1 } },
-    });
-  } catch {}
-
-  // Одобрение заявки = вступление: фиксируем членство в организации
-  await ensureMemberships(request.applicantId, [request.organizationId]);
+    [updated] = await prisma.$transaction([
+      prisma.user.update({
+        where: { id: request.applicantId },
+        data: {
+          organizationId: request.organizationId,
+          role: newRole,
+          isActive: true,
+          tokenVersion: { increment: 1 },
+        },
+      }),
+      prisma.joinRequest.update({
+        where: { id: request.id },
+        data: { status: 'approved', assignedRole: newRole, approverId: me.userId },
+        include: joinRequestInclude,
+      }),
+      // Членство в организации создаём здесь же, а не отдельным запросом
+      // «после» (раньше ensureMemberships мог упасть уже после коммита
+      // основных изменений — заявка одобрена, но 500 на клиенте).
+      prisma.userOrganization.createMany({
+        data: [{ userId: request.applicantId, organizationId: request.organizationId }],
+        skipDuplicates: true,
+      }),
+    ]);
+  } catch (e: any) {
+    // Повторная обработка уже одобренной заявки (двойной клик / две вкладки) —
+    // это конфликт состояния, а не внутренняя ошибка сервера
+    if (e?.code === 'P2025') {
+      return c.json({ error: 'Заявка уже обработана' }, 409);
+    }
+    log.error('join-requests approve failed', e);
+    throw e;
+  }
 
   await writeHistoryBatch('user', updated.id, me.fullName, [
     { field: 'вступление в организацию', newValue: `роль: ${JOIN_ROLE_LABELS[newRole]}` },
@@ -3949,7 +4051,7 @@ app.post('/api/join-requests/:id/approve', authMiddleware, requireRole(['admin']
 });
 
 // Отклонение заявки: пользователь остаётся без организации.
-app.post('/api/join-requests/:id/reject', authMiddleware, requireRole(['admin']), async (c) => {
+app.post('/api/join-requests/:id/reject', authMiddleware, requireRole(JOIN_APPROVE_ROLES), async (c) => {
   const me = c.get('user');
   const request = await prisma.joinRequest.findUnique({
     where: { id: c.req.param('id') },
