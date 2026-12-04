@@ -314,6 +314,25 @@ curl -sI --max-time 10 https://registry.npmjs.org       # проверка до�
 теперь вместо вечного зависания установка быстро переключается между попытками и падает
 с понятной ошибкой, если сеть действительно недоступна.
 
+**Важно про «тихое зависание» (Astra Linux и другие серверы без плагина buildx).**
+Если в начале сборки есть предупреждение
+`buildx Docker CLI plugin not found: falling back to the classic builder`,compose
+использует легаси-сборщик, который НЕ показывает прогресс внутри `RUN npm ci` — слой
+`Step N : RUN npm ci ... ---> Running` может молчать десятки минут, хотя npm активно
+качает пакеты. Что сделано в проекте:
+- в `.npmrc` и во всех Dockerfile включён вывод npm (`progress=true`, `--loglevel=info`) —
+  установка всегда видна построчно;
+- `deploy.sh` автоматически включает BuildKit (`DOCKER_BUILDKIT=1`,
+  `BUILDKIT_PROGRESS=plain`), если плагин `docker buildx` доступен, и перед сборкой
+  явно скачивает базовые образы (`node:22-alpine`, `nginx:1.27-alpine`,
+  `postgres:16-alpine`) с таймаутом 10 минут и подсказками по зеркалам/прокси —
+  зависание на загрузке образов больше не выглядит как «мёртвая» сборка.
+
+Рекомендация для сервера без buildx — установить пакет docker-buildx (в Astra/Debian:
+`apt install docker-buildx-plugin` или `apt install docker-compose-plugin`, который
+обычно тянет buildx) либо просто дождаться завершения тихого слоя: при доступном
+реестре сборка backend занимает ~3–8 минут на типовом VPS.
+
 ### Порт уже занят
 
 ```bash

@@ -294,6 +294,48 @@ EOF" || { warn "Не удалось подменить pg_hba.conf"; return 1; }
   fi
 
   echo "🔨 Собираем образы и запускаем сервисы..."
+
+  # ------------------------------------------------------------
+  # ВКЛЮЧЕНИЕ BUILDKIT (исправление «зависания» сборки).
+  # Предупреждение «buildx Docker CLI plugin not found: falling back to the
+  # classic builder» означает, что compose вызывает классический (легаси)
+  # builder. У него нет параллельной загрузки слоёв и — главное — он не
+  # показывает прогресс RUN-слоев: на медленных/блокируемых сетях (Astra Linux)
+  # сборка выглядит зависшей навсегда («Step 14/41 : RUN npm ci ---> Running»
+  # и тишина), хотя npm молча качает/ретраит. Если доступен docker buildx —
+  # переключаем compose на BuildKit (DOCKER_BUILDKIT=1 + BUILDKIT_PROGRESS=plain:
+  # в не-TUI логах виден построчный прогресс каждой установки).
+  # ------------------------------------------------------------
+  if docker buildx version >/dev/null 2>&1; then
+    export DOCKER_BUILDKIT=1
+    export COMPOSE_DOCKER_CLI_BUILD=1
+    export BUILDKIT_PROGRESS="${BUILDKIT_PROGRESS:-plain}"
+    ok "BuildKit включён (progress=plain) — сборка будет показывать прогресс"
+  else
+    warn "docker buildx не найден — используется классический builder (вывод npm включён через .npmrc/Dockerfile)"
+  fi
+
+  # ------------------------------------------------------------
+  # ПРЕДВАРИТЕЛЬНАЯ ЗАГРУЗКА БАЗОВЫХ ОБРАЗОВ (устранение тихого зависания на
+  # первом же шаге). Классический builder скачивает node:22-alpine /
+  # postgres:16-alpine ВНУТРИ compose-сборки без явных сообщений; если реестр
+  # Docker Hub отвечает медленно или блокируется, деплой «висит» ещё до Step 1.
+  # Отдельный `docker pull` показывает прогресс и даёт понятную ошибку с
+  # подсказкой про зеркало/прокси. Сбой не фатален: compose повторит сам.
+  # ------------------------------------------------------------
+  for img in node:22-alpine nginx:1.27-alpine postgres:16-alpine; do
+    if ! docker image inspect "$img" >/dev/null 2>&1; then
+      echo "⬇️  Загружаю базовый образ $img ..."
+      if ! timeout 600 docker pull "$img"; then
+        warn "Не удалось скачать $img за отведённое время."
+        warn "  Варианты: 1) задать зеркало в /etc/docker/daemon.json (\"registry-mirrors\")"
+        warn "            2) proxy в daemon.json (\"proxies\") + systemctl restart docker"
+        warn "            3) проверить DNS (8.8.8.8) — см. DEPLOY.md"
+        warn "  Пробую продолжить — compose попробует скачать образ сам."
+      fi
+    fi
+  done
+
   # Пробрасываем NPM_REGISTRY / прокси в build-арги, если заданы в .env —
   # это лечит «вечное зависание» npm install при недоступности registry.npmjs.org.
   BUILD_ARGS=""

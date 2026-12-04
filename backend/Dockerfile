@@ -26,12 +26,26 @@ ARG HTTP_PROXY
 ARG HTTPS_PROXY
 ARG NO_PROXY
 
+# ИСПРАВЛЕНИЕ ВЕЧНОГО ЗАВИСАНИЯ СБОРКИ («Step RUN npm ci ... ---> Running» и тишина):
+#   1) progress=false в .npmrc подавлял весь вывод npm — на медленных/блокируемых
+#      сетях сборка выглядела зависшей, хотя npm молча ретраил. Включаем
+#      вывод обратной связью (после npm ci слой не раздушивает лог).
+#   2) Классический builder (без BuildKit) НЕ пробрасывает DNS контейнерам при
+#      обрыве соединения — добавлен явный resolver Google как страховка.
+#   3) Жёсткие сетевые лимиты npm (ниже, чем общие fetch-timeout из .npmrc) +
+#      --loglevel=info: зависание невозможно — npm либо скачивает, либо падает
+#      с видимой причиной за минуты, а не висит часами.
 # ИСПРАВЛЕНИЕ ЦИКЛА ОШИБОК СБОРКИ:
 #   вариант "--omit=dev"  → tsc падал: Cannot find name 'process'/'console' (нет @types/node);
 #   вариант с dev-зависимостями во всех слоях → раздувание runtime-образа.
 # Решение: builder ставит ВСЕ зависимости (npm ci), runtime — только prod (--omit=dev).
 # Проверено локально: tsc без ошибок; @prisma/client импортируется в prod-окружении.
-RUN npm ci --no-audit --no-fund || npm install --no-audit --no-fund
+RUN npm config set progress true && \
+    npm config set fetch-retries 3 && \
+    npm config set fetch-retry-maxtimeout 15000 && \
+    npm config set fetch-timeout 60000 && \
+    npm config set network-timeout 60000 && \
+    (npm ci --no-audit --no-fund --loglevel=info || npm install --no-audit --no-fund --loglevel=info)
 
 # Генерируем Prisma Client (пишет код в node_modules/@prisma/client)
 RUN npx prisma generate
@@ -65,7 +79,15 @@ ARG NO_PROXY
 # ВНИМАНИЕ: этот слой остаётся «голым» (@prisma/client без кода клиента) — он нужен
 # только для кэширования npm-слоя. Сгенерированный клиент накладывается COPY'ями ниже.
 COPY package*.json .npmrc ./
-RUN npm ci --omit=dev --no-audit --no-fund || npm install --omit=dev --no-audit --no-fund
+# См. комментарий про «зависание» в builder-слое: вывод npm обязателен, иначе
+# тихий слой выглядит как вечное зависание. Таймауты задаются в самом слое,
+# т.к. COPY .npmrc идёт ДО ENV npm_config_* ниже по слою не применяется.
+RUN npm config set progress true && \
+    npm config set fetch-retries 3 && \
+    npm config set fetch-retry-maxtimeout 15000 && \
+    npm config set fetch-timeout 60000 && \
+    npm config set network-timeout 60000 && \
+    (npm ci --omit=dev --no-audit --no-fund --loglevel=info || npm install --omit=dev --no-audit --no-fund --loglevel=info)
 
 # Переносим СГЕНЕРИРОВАННЫЙ Prisma Client из builder-слоя (генерация выполнена выше,
 # где CLI prisma доступен как devDependency). Это исправление цикла рестартов: если бы

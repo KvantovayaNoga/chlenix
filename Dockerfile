@@ -28,8 +28,17 @@ ARG HTTP_PROXY
 ARG HTTPS_PROXY
 ARG NO_PROXY
 
-# Устанавливаем зависимости (ci быстрее и воспроизводимее; fallback на install)
-RUN npm ci --no-audit --no-fund || npm install --no-audit --no-fund
+# Устанавливаем зависимости (ci быстрее и воспроизводимее; fallback на install).
+# ВАЖНО (исправление «вечного зависания» сборки): npm config задаются ВНУТРИ слоя,
+# т.к. ENV npm_config_* объявлены ниже по файлу и к этому RUN уже применены, а
+# прогресс/таймауты из .npmrc перестрахованы здесь явно. Без вывода прогресса
+# слой «RUN npm ci ---> Running» на медленных сетях выглядит зависшим навсегда.
+RUN npm config set progress true && \
+    npm config set fetch-retries 3 && \
+    npm config set fetch-retry-maxtimeout 15000 && \
+    npm config set fetch-timeout 60000 && \
+    npm config set network-timeout 60000 && \
+    (npm ci --no-audit --no-fund --loglevel=info || npm install --no-audit --no-fund --loglevel=info)
 
 # Копируем исходники
 COPY . .
