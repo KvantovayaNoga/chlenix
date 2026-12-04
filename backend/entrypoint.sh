@@ -53,9 +53,13 @@ EOF
 mv -f ./wait-db.cjs.tmp ./wait-db.cjs
 
 # Проверка целостности клиента (уже из APP_DIR — резолвинг идёт от app/node_modules).
-# Пишем диагностику в файл, а не в $(...) — вложенные кавычки node -e внутри
-# command substitution ненадёжны в разных POSIX-шеллах (busybox/dash/bash).
-node - <<'EOF' > /tmp/prisma-diag.txt 2>/dev/null || true
+# ВАЖНО (исправление «Cannot find module '/app/-'» на старте контейнера):
+# раньше диагностика читалась через `node -` с heredoc. В docker run/stdin может
+# НЕ быть вообще (например, контейнер поднят без -i), и тогда '-' трактуется как
+# имя файла — entrypoint падал с exit 1 по set -e ещё до ожидания БД → цикл
+# рестартов и nginx 502/503 на /api/*. Теперь диагностика пишется в реальный
+# .cjs-файл рядом с package.json (резолвинг модулей идёт от /app/node_modules).
+cat > ./diag.cjs.tmp <<'EOF'
 try {
   const c = require('@prisma/client');
   if (typeof c.PrismaClient !== 'function') { console.log('PrismaClient is not a function'); process.exit(0); }
@@ -63,8 +67,9 @@ try {
   console.log(((e && e.code) || '') + ' | ' + String((e && e.message) || e).split('\n')[0]);
 }
 EOF
-DIAG=$(cat /tmp/prisma-diag.txt 2>/dev/null || true)
-rm -f /tmp/prisma-diag.txt
+mv -f ./diag.cjs.tmp ./diag.cjs
+DIAG=$(node ./diag.cjs 2>/dev/null || true)
+rm -f ./diag.cjs
 # Если клиент сломан — чиним его ОДИН раз до цикла ожидания: иначе 90 итераций
 # wait-цикла с npm ci внутри каждой превращались бы в бесконечную починку.
 if [ "$DIAG" != "" ]; then
