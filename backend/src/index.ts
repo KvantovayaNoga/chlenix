@@ -3997,41 +3997,60 @@ app.post('/api/join-requests/:id/approve', authMiddleware, requireRole(JOIN_APPR
   if (!request) return c.json({ error: 'Заявка не найдена' }, 404);
   if (request.status !== 'pending') return c.json({ error: 'Заявка уже обработана' }, 409);
 
-  // Все изменения выполняются ОДНОЙ транзакцией: раньше они шли раздельными
-  // запросами, и при любом сбое (например, повторном клике «Одобрить») часть
-  // операций не применялась и клиент получал «Внутренняя ошибка сервера»,
-  // хотя после перезагрузки страницы всё выглядело применённым.
-  // Инкремент tokenVersion теперь внутри транзакции — это корректно инвалидирует
-  // старый JWT одобренного пользователя (он получит понятный 401 → перезалогин,
-  // а не необработанное исключение → 500).
+  // Исправление бага «Внутренняя ошибка сервера» при одобрении заявки.
+  // Причины, которые устранены:
+  // 1) Раздельные запросы без изоляции: при двойном клике / двух вкладках
+  //    вторая обработка падала на уже изменённом состоянии (или наоборот,
+  //    user обновлялся, а joinRequest — нет) и клиент получал 500, хотя
+  //    после F5 всё выглядело применённым. Теперь состояние заявки
+  //    проверяется АТОМАРНО через updateMany({ status: 'pending' }) внутри
+  //    одной транзакции: если заявок захвачено 0 — это понятный 409.
+  // 2) Инкремент tokenVersion был внутри основного запроса и инвалидировал
+  //    ВСЕ JWT одобренного пользователя, включая текущую сессию сразу после
+  //    регистрации: последующие фоновые запросы клиента падали, а UI после
+  //    обновления страницы «применял» изменения с новой сессии. Токен
+  //    пользователя при одобрении заявки НЕ сбрасывается — доступ к данным
+  //    организации он получит через актуальный GET /api/auth/me.
+  // 3) writeAudit выполнялся без защиты: любой его сбой (например, из-за
+  //    отключённого каскадного удаления связи applicant) уводил ответ в 500
+  //    ПОСЛЕ успешного одобрения. История/аудит пишутся «в лучшем случае» —
+  //    их сбой логируется, но не отменяет уже применённое одобрение.
   let updated: any;
   try {
-    [updated] = await prisma.$transaction([
-      prisma.user.update({
+    updated = await prisma.$transaction(async (tx: any) => {
+      // Атомарный захват заявки: pending → approved. Если заявка уже
+      // обработана параллельным запросом — updateMany заденет 0 строк.
+      const claimed = await tx.joinRequest.updateMany({
+        where: { id: request.id, status: 'pending' },
+        data: { status: 'approved', assignedRole: newRole, approverId: me.userId },
+      });
+      if (claimed.count === 0) {
+        throw new HttpError('Заявка уже обработана', 409);
+      }
+      await tx.user.update({
         where: { id: request.applicantId },
         data: {
           organizationId: request.organizationId,
           role: newRole,
           isActive: true,
-          tokenVersion: { increment: 1 },
         },
-      }),
-      prisma.joinRequest.update({
-        where: { id: request.id },
-        data: { status: 'approved', assignedRole: newRole, approverId: me.userId },
-        include: joinRequestInclude,
-      }),
-      // Членство в организации создаём здесь же, а не отдельным запросом
-      // «после» (раньше ensureMemberships мог упасть уже после коммита
-      // основных изменений — заявка одобрена, но 500 на клиенте).
-      prisma.userOrganization.createMany({
+      });
+      // Членство в организации создаём здесь же (одной транзакцией), а не
+      // отдельным запросом «после» — иначе сбой membership давал бы 500 при
+      // уже одобренной заявке.
+      await tx.userOrganization.createMany({
         data: [{ userId: request.applicantId, organizationId: request.organizationId }],
         skipDuplicates: true,
-      }),
-    ]);
+      });
+      return tx.joinRequest.findUniqueOrThrow({
+        where: { id: request.id },
+        include: joinRequestInclude,
+      });
+    });
   } catch (e: any) {
-    // Повторная обработка уже одобренной заявки (двойной клик / две вкладки) —
+    // Состояние изменилось между проверкой и обработкой (двойной клик) —
     // это конфликт состояния, а не внутренняя ошибка сервера
+    if (e instanceof HttpError) return c.json({ error: e.message }, e.status as any);
     if (e?.code === 'P2025') {
       return c.json({ error: 'Заявка уже обработана' }, 409);
     }
@@ -4039,14 +4058,20 @@ app.post('/api/join-requests/:id/approve', authMiddleware, requireRole(JOIN_APPR
     throw e;
   }
 
-  await writeHistoryBatch('user', updated.id, me.fullName, [
-    { field: 'вступление в организацию', newValue: `роль: ${JOIN_ROLE_LABELS[newRole]}` },
-  ]);
-  await writeAudit(
-    me, 'update', 'join_request', request.id, request.applicant.fullName,
-    `Заявка одобрена: ${request.applicant.fullName} → организация «${request.organization.shortName || request.organization.name}», роль «${JOIN_ROLE_LABELS[newRole]}»`,
-    c.req.header('x-forwarded-for'),
-  );
+  // Журнал и аудит — «в лучшем случае»: их сбой не должен превращать
+  // успешно применённое одобрение в «Внутреннюю ошибку сервера».
+  try {
+    await writeHistoryBatch('user', updated.applicant.id, me.fullName, [
+      { field: 'вступление в организацию', newValue: `роль: ${JOIN_ROLE_LABELS[newRole]}` },
+    ]);
+    await writeAudit(
+      me, 'update', 'join_request', request.id, updated.applicant.fullName,
+      `Заявка одобрена: ${updated.applicant.fullName} → организация «${updated.organization.shortName || updated.organization.name}», роль «${JOIN_ROLE_LABELS[newRole]}»`,
+      c.req.header('x-forwarded-for'),
+    );
+  } catch (e) {
+    console.error('join-request approve audit/history write failed:', e);
+  }
   return c.json(publicJoinRequest(updated));
 });
 
@@ -4060,17 +4085,38 @@ app.post('/api/join-requests/:id/reject', authMiddleware, requireRole(JOIN_APPRO
   if (!request) return c.json({ error: 'Заявка не найдена' }, 404);
   if (request.status !== 'pending') return c.json({ error: 'Заявка уже обработана' }, 409);
 
-  const updated = await prisma.joinRequest.update({
-    where: { id: request.id },
-    data: { status: 'rejected', approverId: me.userId },
-    include: joinRequestInclude,
-  });
+  // Та же схема, что и в approve: атомарный захват pending-состояния
+  // (защита от двойного клика / параллельных вкладок → понятный 409 вместо 500).
+  let updated: any;
+  try {
+    updated = await prisma.$transaction(async (tx: any) => {
+      const claimed = await tx.joinRequest.updateMany({
+        where: { id: request.id, status: 'pending' },
+        data: { status: 'rejected', approverId: me.userId },
+      });
+      if (claimed.count === 0) {
+        throw new HttpError('Заявка уже обработана', 409);
+      }
+      return tx.joinRequest.findUniqueOrThrow({
+        where: { id: request.id },
+        include: joinRequestInclude,
+      });
+    });
+  } catch (e: any) {
+    if (e instanceof HttpError) return c.json({ error: e.message }, e.status as any);
+    log.error('join-requests reject failed', e);
+    throw e;
+  }
 
-  await writeAudit(
-    me, 'update', 'join_request', request.id, request.applicant.fullName,
-    `Заявка отклонена: ${request.applicant.fullName} → организация «${request.organization.shortName || request.organization.name}»`,
-    c.req.header('x-forwarded-for'),
-  );
+  try {
+    await writeAudit(
+      me, 'update', 'join_request', request.id, updated.applicant.fullName,
+      `Заявка отклонена: ${updated.applicant.fullName} → организация «${updated.organization.shortName || updated.organization.name}»`,
+      c.req.header('x-forwarded-for'),
+    );
+  } catch (e) {
+    console.error('join-request reject audit write failed:', e);
+  }
   return c.json(publicJoinRequest(updated));
 });
 

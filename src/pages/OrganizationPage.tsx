@@ -1,4 +1,4 @@
-import { useState, useEffect, type ReactNode, type FormEvent } from 'react';
+import { useState, useEffect, useCallback, type ReactNode, type FormEvent } from 'react';
 import { useNavigate } from '../router';
 import { useAuthStore } from '../store/authStore';
 import { useDataStore } from '../store/dataStore';
@@ -23,6 +23,8 @@ import {
   BadgeCheck,
   Briefcase,
   History,
+  LogIn,
+  Clock,
 } from 'lucide-react';
 import type { Organization, OrganizationLegalForm, Employee } from '../types';
 import { HeadStar } from '../components/HeadStar';
@@ -107,25 +109,198 @@ function OrganizationSkeleton() {
   );
 }
 
-function EmptyOrganizationState({ onCreate }: { onCreate: () => void }) {
+// ── Пустое состояние «Организация» для пользователя БЕЗ организации ──────
+// Пользователь выбирает организацию из списка и подаёт заявку на вступление
+// (POST /api/join-requests). Заявку одобряют администратор системы или
+// кадровый специалист в разделе «Администрирование»; при одобрении
+// пользователю выдаётся роль (по умолчанию — «Пользователь»).
+interface MyJoinRequest {
+  id: string;
+  status: 'pending' | 'approved' | 'rejected';
+  createdAt: string;
+  organization: { id: string; name: string; shortName: string | null };
+}
+
+// Карточка для роли без права создания организации (синхронно с бэкендом:
+// POST /api/organizations — ORG_CREATE_ROLES = admin|HR): подсказка + кнопка
+// перехода к заявке на вступление.
+function EmptyOrganizationState({ onCreate, onJoin }: { onCreate?: () => void; onJoin?: () => void }) {
   return (
     <div className="flex flex-col items-center justify-center py-20 px-4">
       <div className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-2xl shadow-2xl p-10 md:p-14 max-w-xl w-full text-center">
         <div className="inline-flex items-center justify-center w-20 h-20 bg-indigo-500/20 rounded-2xl mb-6 border border-indigo-500/30">
           <Building2 className="w-10 h-10 text-indigo-600 dark:text-indigo-400" />
         </div>
-        <h2 className="text-2xl font-bold text-gray-800 dark:text-white mb-3">У вас ещё нет организации</h2>
+        {onCreate ? (
+          <>
+            <h2 className="text-2xl font-bold text-gray-800 dark:text-white mb-3">У вас ещё нет организации</h2>
+            <p className="text-gray-500 dark:text-slate-400 mb-8 leading-relaxed">
+              Создайте карточку своей организации, чтобы вести учёт сотрудников, оборудования и активов.
+              После создания вы сможете просматривать и редактировать реквизиты в любое время.
+            </p>
+            <button
+              onClick={onCreate}
+              className="inline-flex items-center gap-2 px-8 py-3 bg-indigo-600 text-white rounded-xl font-medium hover:bg-indigo-700 transition-all duration-200 shadow-lg shadow-indigo-600/30"
+            >
+              <Plus className="w-5 h-5" />
+              Создать организацию
+            </button>
+          </>
+        ) : (
+          <>
+            <h2 className="text-2xl font-bold text-gray-800 dark:text-white mb-3">Вы не состоите в организации</h2>
+            <p className="text-gray-500 dark:text-slate-400 mb-8 leading-relaxed">
+              Создание организаций доступно администратору системы и специалисту по кадрам.
+              Вы можете подать заявку на вступление в одну из существующих организаций —
+              её одобрит администратор или кадровый специалист.
+            </p>
+            <button
+              onClick={onJoin}
+              className="inline-flex items-center gap-2 px-8 py-3 bg-indigo-600 text-white rounded-xl font-medium hover:bg-indigo-700 transition-all duration-200 shadow-lg shadow-indigo-600/30"
+            >
+              <LogIn className="w-5 h-5" />
+              Подать заявку на вступление
+            </button>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function JoinOrganizationState() {
+  const [orgs, setOrgs] = useState<{ id: string; name: string; shortName: string | null }[]>([]);
+  const [mine, setMine] = useState<MyJoinRequest[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError('');
+    try {
+      // Публичный список организаций доступен без прав администратора —
+      // именно из него пользователь выбирает, куда подать заявку.
+      const res = await api.get<{ organizations: { id: string; name?: string; shortName?: string }[] }>('/public/organizations');
+      setOrgs((res.organizations ?? []).map((o) => ({
+        id: o.id,
+        name: o.name ?? '',
+        shortName: o.shortName ?? null,
+      })));
+      setMine(await api.get<MyJoinRequest[]>('/join-requests/mine'));
+    } catch (e: any) {
+      setError(e?.message ?? 'Не удалось загрузить список организаций');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => { void load(); }, [load]);
+
+  const pendingByOrg = new Map(
+    mine.filter((r) => r.status === 'pending').map((r) => [r.organization.id, r]),
+  );
+
+  const handleJoin = async (organizationId: string) => {
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      await api.post('/join-requests', { organizationId });
+      setNotice('Заявка отправлена. Ожидайте одобрения администратора или специалиста по кадрам.');
+      await load();
+    } catch (e: any) {
+      setError(e?.message ?? 'Не удалось отправить заявку');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCancel = async (id: string) => {
+    setBusy(true);
+    setError('');
+    try {
+      await api.delete(`/join-requests/${id}`);
+      await load();
+    } catch (e: any) {
+      setError(e?.message ?? 'Не удалось отменить заявку');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="max-w-2xl mx-auto">
+      <div className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-2xl shadow-2xl p-8 md:p-10 text-center">
+        <div className="inline-flex items-center justify-center w-20 h-20 bg-indigo-500/20 rounded-2xl mb-6 border border-indigo-500/30">
+          <LogIn className="w-10 h-10 text-indigo-600 dark:text-indigo-400" />
+        </div>
+        <h2 className="text-2xl font-bold text-gray-800 dark:text-white mb-3">Вы не состоите в организации</h2>
         <p className="text-gray-500 dark:text-slate-400 mb-8 leading-relaxed">
-          Создайте карточку своей организации, чтобы вести учёт сотрудников, оборудования и активов.
-          После создания вы сможете просматривать и редактировать реквизиты в любое время.
+          Выберите организацию и подайте заявку на вступление. Её одобрит администратор
+          системы или специалист по кадрам — после одобрения вы получите доступ
+          к данным организации с ролью «Пользователь».
         </p>
-        <button
-          onClick={onCreate}
-          className="inline-flex items-center gap-2 px-8 py-3 bg-indigo-600 text-white rounded-xl font-medium hover:bg-indigo-700 transition-all duration-200 shadow-lg shadow-indigo-600/30"
-        >
-          <Plus className="w-5 h-5" />
-          Создать организацию
-        </button>
+
+        {error && (
+          <div className="mb-4 p-3 bg-red-50 dark:bg-red-900/30 border border-red-200 dark:border-red-800 rounded-lg text-red-600 dark:text-red-300 text-sm text-left">
+            {error}
+          </div>
+        )}
+        {notice && (
+          <div className="mb-4 p-3 bg-green-50 dark:bg-green-900/20 border border-green-200 dark:border-green-800 rounded-lg text-green-700 dark:text-green-300 text-sm text-left">
+            {notice}
+          </div>
+        )}
+
+        {loading ? (
+          <p className="text-sm text-gray-500 dark:text-gray-400 py-6">Загрузка списка организаций…</p>
+        ) : orgs.length === 0 ? (
+          <p className="text-sm text-gray-500 dark:text-gray-400 py-6">
+            В системе пока нет организаций. Создаст их администратор или специалист по
+            кадрам — после этого здесь появится возможность подать заявку.
+          </p>
+        ) : (
+          <div className="space-y-3 text-left">
+            {orgs.map((o) => {
+              const pending = pendingByOrg.get(o.id);
+              return (
+                <div key={o.id} className="flex items-center justify-between gap-4 p-4 bg-gray-50 dark:bg-gray-700 rounded-xl">
+                  <div className="min-w-0 flex items-center gap-3">
+                    <Building2 className="w-5 h-5 text-indigo-500 flex-shrink-0" />
+                    <div className="min-w-0">
+                      <p className="font-medium text-gray-700 dark:text-gray-200 truncate">{o.shortName || o.name}</p>
+                      {o.shortName && o.name && (
+                        <p className="text-xs text-gray-500 dark:text-gray-400 truncate">{o.name}</p>
+                      )}
+                    </div>
+                  </div>
+                  {pending ? (
+                    <span className="flex items-center gap-2 shrink-0 text-sm text-amber-600 dark:text-amber-400">
+                      <Clock className="w-4 h-4" /> Заявка на рассмотрении
+                      <button
+                        onClick={() => void handleCancel(pending.id)}
+                        disabled={busy}
+                        className="ml-1 text-xs text-gray-500 dark:text-gray-400 underline hover:text-red-600 disabled:opacity-50"
+                      >
+                        отменить
+                      </button>
+                    </span>
+                  ) : (
+                    <button
+                      onClick={() => void handleJoin(o.id)}
+                      disabled={busy}
+                      className="shrink-0 inline-flex items-center gap-2 px-4 py-2 bg-indigo-600 text-white rounded-lg text-sm font-medium hover:bg-indigo-700 transition-colors shadow-lg shadow-indigo-600/20 disabled:opacity-50"
+                    >
+                      Подать заявку
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
     </div>
   );
@@ -213,20 +388,10 @@ export function OrganizationPage() {
     if (currentUser?.organizationId && organizations.length === 0) {
       return <OrganizationSkeleton />;
     }
-    return canCreateOrganization()
-      ? <EmptyOrganizationState onCreate={() => navigate('/organization/create')} />
-      : (
-        // Просмотр пустого состояния для ролей без права создания организации
-        // (синхронно с бэкендом: POST /api/organizations — ORG_CREATE_ROLES = admin|HR)
-        <div className="flex flex-col items-center justify-center py-20 px-4 text-center">
-          <Building2 className="w-16 h-16 text-gray-300 dark:text-gray-600 mb-4" />
-          <h2 className="text-xl font-bold text-gray-700 dark:text-gray-200 mb-2">Организация ещё не создана</h2>
-          <p className="text-gray-500 dark:text-gray-400 max-w-md">
-            Создание организаций доступно администратору системы и специалисту по кадрам.
-            Обратитесь к ним, чтобы присоединиться к существующей организации.
-          </p>
-        </div>
-      );
+    // Пользователь без организации: в разделе «Организация» он может
+    // подать заявку на вступление в любую существующую организацию.
+    // Одобрят её администратор или кадровый специалист («Администрирование»).
+    return <JoinOrganizationState />;
   }
 
   const memberCount = users.filter((u) => u.organizationId === organization.id).length || 1;
