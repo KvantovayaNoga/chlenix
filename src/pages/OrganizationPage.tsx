@@ -10,7 +10,6 @@ import {
   Trash2,
   Save,
   X,
-  Plus,
   Users,
   Monitor,
   MapPin,
@@ -119,53 +118,6 @@ interface MyJoinRequest {
   status: 'pending' | 'approved' | 'rejected';
   createdAt: string;
   organization: { id: string; name: string; shortName: string | null };
-}
-
-// Карточка для роли без права создания организации (синхронно с бэкендом:
-// POST /api/organizations — ORG_CREATE_ROLES = admin|HR): подсказка + кнопка
-// перехода к заявке на вступление.
-function EmptyOrganizationState({ onCreate, onJoin }: { onCreate?: () => void; onJoin?: () => void }) {
-  return (
-    <div className="flex flex-col items-center justify-center py-20 px-4">
-      <div className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-2xl shadow-2xl p-10 md:p-14 max-w-xl w-full text-center">
-        <div className="inline-flex items-center justify-center w-20 h-20 bg-indigo-500/20 rounded-2xl mb-6 border border-indigo-500/30">
-          <Building2 className="w-10 h-10 text-indigo-600 dark:text-indigo-400" />
-        </div>
-        {onCreate ? (
-          <>
-            <h2 className="text-2xl font-bold text-gray-800 dark:text-white mb-3">У вас ещё нет организации</h2>
-            <p className="text-gray-500 dark:text-slate-400 mb-8 leading-relaxed">
-              Создайте карточку своей организации, чтобы вести учёт сотрудников, оборудования и активов.
-              После создания вы сможете просматривать и редактировать реквизиты в любое время.
-            </p>
-            <button
-              onClick={onCreate}
-              className="inline-flex items-center gap-2 px-8 py-3 bg-indigo-600 text-white rounded-xl font-medium hover:bg-indigo-700 transition-all duration-200 shadow-lg shadow-indigo-600/30"
-            >
-              <Plus className="w-5 h-5" />
-              Создать организацию
-            </button>
-          </>
-        ) : (
-          <>
-            <h2 className="text-2xl font-bold text-gray-800 dark:text-white mb-3">Вы не состоите в организации</h2>
-            <p className="text-gray-500 dark:text-slate-400 mb-8 leading-relaxed">
-              Создание организаций доступно администратору системы и специалисту по кадрам.
-              Вы можете подать заявку на вступление в одну из существующих организаций —
-              её одобрит администратор или кадровый специалист.
-            </p>
-            <button
-              onClick={onJoin}
-              className="inline-flex items-center gap-2 px-8 py-3 bg-indigo-600 text-white rounded-xl font-medium hover:bg-indigo-700 transition-all duration-200 shadow-lg shadow-indigo-600/30"
-            >
-              <LogIn className="w-5 h-5" />
-              Подать заявку на вступление
-            </button>
-          </>
-        )}
-      </div>
-    </div>
-  );
 }
 
 function JoinOrganizationState() {
