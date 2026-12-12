@@ -40,12 +40,14 @@ ARG NO_PROXY
 #   вариант с dev-зависимостями во всех слоях → раздувание runtime-образа.
 # Решение: builder ставит ВСЕ зависимости (npm ci), runtime — только prod (--omit=dev).
 # Проверено локально: tsc без ошибок; @prisma/client импортируется в prod-окружении.
-RUN npm config set progress true && \
-    npm config set fetch-retries 3 && \
-    npm config set fetch-retry-maxtimeout 15000 && \
-    npm config set fetch-timeout 60000 && \
-    npm config set network-timeout 60000 && \
-    (npm ci --no-audit --no-fund --loglevel=info || npm install --no-audit --no-fund --loglevel=info)
+# ВАЖНО: у npm 10 опции `network-timeout` НЕ существует — `npm config set network-timeout`
+# завершается с ошибкой «`network-timeout` is not a valid npm option» и роняет слой сборки.
+# Аналог из npm@10 — `fetch-timeout`. Конфиг задаём через ENV npm_config_* (легальные ключи).
+ENV npm_config_progress=true \
+    npm_config_fetch_retries=3 \
+    npm_config_fetch_retry_maxtimeout=15000 \
+    npm_config_fetch_timeout=60000
+RUN (npm ci --no-audit --no-fund --loglevel=info || npm install --no-audit --no-fund --loglevel=info)
 
 # Генерируем Prisma Client (пишет код в node_modules/@prisma/client)
 RUN npx prisma generate
@@ -80,14 +82,14 @@ ARG NO_PROXY
 # только для кэширования npm-слоя. Сгенерированный клиент накладывается COPY'ями ниже.
 COPY package*.json .npmrc ./
 # См. комментарий про «зависание» в builder-слое: вывод npm обязателен, иначе
-# тихий слой выглядит как вечное зависание. Таймауты задаются в самом слое,
-# т.к. COPY .npmrc идёт ДО ENV npm_config_* ниже по слою не применяется.
-RUN npm config set progress true && \
-    npm config set fetch-retries 3 && \
-    npm config set fetch-retry-maxtimeout 15000 && \
-    npm config set fetch-timeout 60000 && \
-    npm config set network-timeout 60000 && \
-    (npm ci --omit=dev --no-audit --no-fund --loglevel=info || npm install --omit=dev --no-audit --no-fund --loglevel=info)
+# тихий слой выглядит как вечное зависание. ВАЖНО: `network-timeout` в npm@10
+# НЕ существует (npm config set падает с ошибкой) — используем только легальные
+# ключи через ENV npm_config_*.
+ENV npm_config_progress=true \
+    npm_config_fetch_retries=3 \
+    npm_config_fetch_retry_maxtimeout=15000 \
+    npm_config_fetch_timeout=60000
+RUN (npm ci --omit=dev --no-audit --no-fund --loglevel=info || npm install --omit=dev --no-audit --no-fund --loglevel=info)
 
 # Переносим СГЕНЕРИРОВАННЫЙ Prisma Client из builder-слоя (генерация выполнена выше,
 # где CLI prisma доступен как devDependency). Это исправление цикла рестартов: если бы

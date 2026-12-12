@@ -31,16 +31,19 @@ ARG HTTPS_PROXY
 ARG NO_PROXY
 
 # Устанавливаем зависимости (ci быстрее и воспроизводимее; fallback на install).
-# ВАЖНО (исправление «вечного зависания» сборки): npm config задаются ВНУТРИ слоя,
-# т.к. ENV npm_config_* объявлены ниже по файлу и к этому RUN уже применены, а
-# прогресс/таймауты из .npmrc перестрахованы здесь явно. Без вывода прогресса
-# слой «RUN npm ci ---> Running» на медленных сетях выглядит зависшим навсегда.
-RUN npm config set progress true && \
-    npm config set fetch-retries 3 && \
-    npm config set fetch-retry-maxtimeout 15000 && \
-    npm config set fetch-timeout 60000 && \
-    npm config set network-timeout 60000 && \
-    (npm ci --no-audit --no-fund --loglevel=info || npm install --no-audit --no-fund --loglevel=info)
+# ВАЖНО (исправление «вечного зависания» сборки): сетевые лимиты npm задаются через
+# ENV npm_config_* непосредственно перед слоем (плюс дубли в .npmrc). Без вывода
+# прогресса слой «RUN npm ci ---> Running» на медленных сетях выглядит
+# зависшим навсегда.
+# ВАЖНО: у npm 10 опции `network-timeout` НЕ существует — `npm config set network-timeout`
+# завершается с ошибкой «`network-timeout` is not a valid npm option» и роняет слой сборки.
+# Аналог из npm@10 называется `fetch-timeout`. Все конфиги задаём через npm_config_* ENV
+# ниже по файлу + дублируем в .npmrc (валидные ключи), а здесь только легальные опции.
+ENV npm_config_progress=true \
+    npm_config_fetch_retries=3 \
+    npm_config_fetch_retry_maxtimeout=15000 \
+    npm_config_fetch_timeout=60000
+RUN (npm ci --no-audit --no-fund --loglevel=info || npm install --no-audit --no-fund --loglevel=info)
 
 # Копируем исходники
 COPY . .
