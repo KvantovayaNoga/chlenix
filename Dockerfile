@@ -16,12 +16,12 @@ ARG NO_PROXY
 FROM node:22-alpine AS builder
 WORKDIR /app
 
-# 🔧 Устанавливаем системные зависимости для сборки нативных модулей (если они есть)
-# Это часто решает проблему "вечного" npm install в Alpine
-RUN apk add --no-cache python3 make g++ libc6-compat
+# ВАЖНО: здесь НЕ нужен apk add python3/make/g++ — у фронтенда нет нативных
+# зависимостей, а этот слой ломал сборку: в контексте Dockerfile (корень репо)
+# нет каталога prisma/ (он есть только в backend/). Контейнеру также не требуются
+# python3/make/g++ — их отсутствие не влияет на npm ci для Vite/React.
 
 COPY package*.json .npmrc ./
-COPY prisma ./prisma/
 
 ARG NPM_REGISTRY
 ENV npm_config_registry=${NPM_REGISTRY}
