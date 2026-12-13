@@ -51,6 +51,7 @@ model User {
   virtualMachines   VirtualMachine[]   @relation("VMUpdater")
   networkInterfaces NetworkInterface[] @relation("NIUpdater")
   services          Service[]          @relation("ServiceUpdater")
+  databases         VmDatabase[]       @relation("VmDatabaseUpdater")
   auditLogs         AuditLog[]
   joinRequests      JoinRequest[]      @relation("JoinRequestApplicant")
   approvedRequests  JoinRequest[]      @relation("JoinRequestApprover")
@@ -463,6 +464,7 @@ model VirtualMachine {
 
   networkInterfaces NetworkInterface[]
   services          Service[]
+  databases         VmDatabase[]
 
   @@index([organizationId])
   @@index([hostServerId])
@@ -520,6 +522,8 @@ model Service {
   // Порт(ы) сервиса: строка, чтобы поддерживать несколько портов через запятую (напр. "80, 443")
   port             String?
   description      String?
+  // Чекбокс «Наличие URL»: массив строк [{url, description}]; пустой/null — URL нет.
+  urls             Json?
   status           ServiceStatus @default(active)
   createdAt        DateTime      @default(now()) @map("created_at")
   updatedAt        DateTime      @updatedAt @map("updated_at")
@@ -537,6 +541,28 @@ enum ServiceStatus {
   active
   inactive
   maintenance
+}
+
+// ============================================================
+// СУБД на ВМ (по аналогии с сервисами; отображаются в карточке ВМ
+// перед сервисами как более приоритетные)
+// ============================================================
+model VmDatabase {
+  id               String   @id @default(uuid())
+  virtualMachineId String   @map("virtual_machine_id")
+  name             String
+  version          String?
+  port             String?
+  description      String?
+  createdAt        DateTime @default(now()) @map("created_at")
+  updatedAt        DateTime @updatedAt @map("updated_at")
+  updatedById      String?  @map("updated_by")
+
+  virtualMachine VirtualMachine @relation(fields: [virtualMachineId], references: [id], onDelete: Cascade)
+  updatedBy      User?          @relation("VmDatabaseUpdater", fields: [updatedById], references: [id])
+
+  @@index([virtualMachineId])
+  @@map("vm_databases")
 }
 
 // ============================================================

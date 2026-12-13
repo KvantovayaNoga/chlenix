@@ -126,7 +126,7 @@ function ClusterBlock({
           <span className="text-[11px] text-gray-500 dark:text-gray-400 whitespace-nowrap hidden sm:inline">
             {cluster.cpuTotal > 0 && `CPU ${cluster.cpuUsed}/${cluster.cpuTotal}`}
             {cluster.cpuTotal > 0 && cluster.ramTotal > 0 && ' • '}
-            {cluster.ramTotal > 0 && `RAM ${cluster.ramUsed}/${cluster.ramTotal} ГБ`}
+            {cluster.ramTotal > 0 && `RAM ${cluster.ramUsed}/${cluster.ramTotal} Гб`}
             {cluster.diskTotalGB > 0 && ` • Диски ${formatGB(cluster.diskTotalGB)}`}
           </span>
         )}
@@ -138,7 +138,7 @@ function ClusterBlock({
           {hasResources && (
             <div className="flex flex-wrap gap-4 pt-3">
               <UsageBar label="vCPU кластера" used={cluster.cpuUsed} total={cluster.cpuTotal} unit="" />
-              <UsageBar label="RAM кластера" used={cluster.ramUsed} total={cluster.ramTotal} unit=" ГБ" />
+              <UsageBar label="RAM кластера" used={cluster.ramUsed} total={cluster.ramTotal} unit=" Гб" />
               <UsageBar label="Ёмкость СХД" used={0} total={cluster.diskTotalGB} fmt={formatGB} />
             </div>
           )}
@@ -306,7 +306,7 @@ export function VirtualizationPlatformPage() {
                   при нехватке места — горизонтальный скролл без видимой полосы прокрутки. */}
               <div className="hidden md:flex w-1/2 min-w-0 items-start gap-4 overflow-x-auto no-scrollbar shrink-0 justify-end">
                 <UsageBar label="vCPU" used={p.cpuUsed} total={p.cpuTotal} unit="" />
-                <UsageBar label="RAM" used={p.ramUsed} total={p.ramTotal} unit=" ГБ" />
+                <UsageBar label="RAM" used={p.ramUsed} total={p.ramTotal} unit=" Гб" />
                 <UsageBar label="Диски" used={p.vmDiskTotalGB} total={p.diskTotalGB} fmt={formatGB} />
               </div>
             </div>
@@ -496,7 +496,7 @@ export function VirtualizationPlatformPage() {
                         <button
                           key={v.id}
                           onClick={() => navigate('/servers')}
-                          title={`${v.os || ''} • ${v.cpuCores} CPU / ${v.ramGB} ГБ RAM`}
+                          title={`${v.os || ''} • ${v.cpuCores} CPU / ${v.ramGB} Гб RAM`}
                           className="px-3 py-1.5 rounded-lg text-xs font-medium bg-indigo-50 dark:bg-indigo-900/30 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 transition-colors text-left"
                         >
                           <span className="block">{v.name}</span>
@@ -573,7 +573,7 @@ function HostRow({ host, vmCount, branchName, onOpen }: { host: Equipment; vmCou
       <div className="min-w-0 flex-1">
         <p className="font-medium text-gray-800 dark:text-gray-100 truncate">{host.name}</p>
         <p className="text-xs text-gray-500 dark:text-gray-400">
-          {host.brand} {host.model} • {host.cpuCores || '?'} CPU / {host.ramGB || '?'} ГБ • {branchName}
+          {host.brand} {host.model} • {host.cpuCores || '?'} CPU / {host.ramGB || '?'} Гб • {branchName}
         </p>
       </div>
       <VmCountBadge count={vmCount} onClick={onOpen} title={`Показать ВМ хоста ${host.name || 'без имени'} (${vmCount})`} />

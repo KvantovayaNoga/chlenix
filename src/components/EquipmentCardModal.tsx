@@ -70,11 +70,10 @@ export function EquipmentCardModal({ equipmentId, onClose }: { equipmentId: stri
   const isCluster = eq.serverRole === 'cluster';
   const isVirtualizationServer = eq.category === 'server' && !!eq.serverRole;
 
+  // Конвертация единиц объёма убрана: всегда отображаем Гб.
   const fmtGb = (gb: number | null | undefined) => {
     if (gb == null) return null;
-    if (gb >= 1024 * 1024) return `${(gb / 1024 / 1024).toLocaleString('ru-RU')} ПБ`;
-    if (gb >= 1024) return `${(gb / 1024).toLocaleString('ru-RU')} ТБ`;
-    return `${gb.toLocaleString('ru-RU')} ГБ`;
+    return `${gb.toLocaleString('ru-RU')} Гб`;
   };
 
   return (
@@ -142,7 +141,7 @@ export function EquipmentCardModal({ equipmentId, onClose }: { equipmentId: stri
             {(eq.cpuCores != null || eq.ramGB != null || eq.diskGB != null) && (
               <Row icon={Cpu} label="Ресурсы" value={[
                 eq.cpuCores != null ? `${eq.cpuCores} ядер` : null,
-                eq.ramGB != null ? `${eq.ramGB} ГБ ОЗУ` : null,
+                eq.ramGB != null ? `${eq.ramGB} Гб ОЗУ` : null,
                 eq.diskGB != null ? `${fmtGb(eq.diskGB)} диск` : null,
               ].filter(Boolean).join(' • ')} />
             )}

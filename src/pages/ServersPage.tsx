@@ -359,7 +359,7 @@ export function ServersPage() {
               <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-sm mb-3">
                 <div><span className="text-gray-600 dark:text-gray-400 text-xs">Хост:</span><p className="font-medium text-gray-700 dark:text-gray-200">{getServerName(vm.hostServerId)}</p></div>
                 <div><span className="text-gray-600 dark:text-gray-400 text-xs">Кластер:</span><p className="font-medium text-gray-700 dark:text-gray-200">{getVmClusterName(vm)}</p></div>
-                <div><span className="text-gray-600 dark:text-gray-400 text-xs">Ресурсы:</span><p className="font-medium text-gray-700 dark:text-gray-200">{vm.cpuCores} CPU / {vm.ramGB} ГБ / {vm.diskGB} ГБ</p></div>
+                <div><span className="text-gray-600 dark:text-gray-400 text-xs">Ресурсы:</span><p className="font-medium text-gray-700 dark:text-gray-200">{vm.cpuCores} CPU / {vm.ramGB} Гб / {vm.diskGB} Гб</p></div>
                 <div><span className="text-gray-600 dark:text-gray-400 text-xs">Ответ. (инфра):</span><p className="font-medium text-gray-700 dark:text-gray-200">{getEmployeeName(vm.responsibleEmployeeId)}</p></div>
                 <div><span className="text-gray-600 dark:text-gray-400 text-xs">Ответ. (сервисы):</span><p className="font-medium text-gray-700 dark:text-gray-200">{getEmployeeName(vm.serviceResponsibleEmployeeId)}</p></div>
               </div>
@@ -551,8 +551,8 @@ export function VMDetailModal({ vm, onClose, canEdit, isAdmin, employees, servic
             <div><span className="text-gray-400">Hostname:</span> <span className="font-mono text-gray-200">{vm.hostname}</span></div>
             <div><span className="text-gray-400">ОС:</span> <span className="text-gray-200">{vm.os}</span></div>
             <div><span className="text-gray-400">CPU:</span> <span className="text-gray-200">{vm.cpuCores} ядер</span></div>
-            <div><span className="text-gray-400">RAM:</span> <span className="text-gray-200">{vm.ramGB} ГБ</span></div>
-            <div><span className="text-gray-400">Диск:</span> <span className="text-gray-200">{vm.diskGB} ГБ</span></div>
+            <div><span className="text-gray-400">RAM:</span> <span className="text-gray-200">{vm.ramGB} Гб</span></div>
+            <div><span className="text-gray-400">Диск:</span> <span className="text-gray-200">{vm.diskGB} Гб</span></div>
             <div><span className="text-gray-400">Хост:</span> <span className="text-gray-200">{getServerName(vm.hostServerId)}</span></div>
             <div><span className="text-gray-400">Кластер:</span> <span className="text-gray-200">{getVmClusterName(vm)}</span></div>
             <div><span className="text-gray-400">Статус:</span> <span className={`px-2 py-0.5 rounded text-xs ${vmStatusLabels[vm.status as keyof typeof vmStatusLabels].color}`}>{vmStatusLabels[vm.status as keyof typeof vmStatusLabels].label}</span></div>
@@ -744,8 +744,8 @@ function VMEditModal({ vm, onClose, onSave, servers, employees, saveError, conso
               )}
             </div>
             <div><label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">CPU (ядер)</label><input type="number" value={formData.cpuCores} onChange={(e) => setFormData(p => ({ ...p, cpuCores: +e.target.value }))} className="w-full px-3 py-2 border border-gray-200 dark:border-gray-600 rounded-lg focus:ring-2 focus:ring-indigo-500 outline-none bg-white dark:bg-gray-700 text-gray-800 dark:text-gray-200" min="1" /></div>
-            <div><DecimalInput label="RAM (ГБ)" value={formData.ramGB} onChange={(v) => setFormData(p => ({ ...p, ramGB: v ?? 0 }))} placeholder="Например: 8 или 4,5" /></div>
-            <div><StorageField label="Диск" valueGB={formData.diskGB} onChange={(gb) => setFormData(p => ({ ...p, diskGB: gb ?? 0 }))} placeholder="Например: 100 или 1,5" hint="Объём хранится в ГБ; единица выбора (КБ…ПБ) — для удобства ввода." /></div>
+            <div><DecimalInput label="RAM (Гб)" value={formData.ramGB} onChange={(v) => setFormData(p => ({ ...p, ramGB: v ?? 0 }))} placeholder="Например: 8 или 4,5" /></div>
+            <div><StorageField label="Диск" valueGB={formData.diskGB} onChange={(gb) => setFormData(p => ({ ...p, diskGB: gb ?? 0 }))} placeholder="Например: 100 или 1,5" hint="Объём указывается в Гб. Дробные значения — только через запятую." /></div>
             <div><label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Статус</label><select value={formData.status} onChange={(e) => setFormData(p => ({ ...p, status: e.target.value }))} className="w-full px-3 py-2 border border-gray-200 dark:border-gray-600 rounded-lg focus:ring-2 focus:ring-indigo-500 outline-none bg-white dark:bg-gray-700 text-gray-800 dark:text-gray-200">{Object.entries(vmStatusLabels).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}</select></div>
           </div>
           {/* П.4: чекбокс «Консоль управления гипервизором» показывается только

@@ -149,7 +149,7 @@ function MemberPicker({
                 )}
                 {it.serverRole === 'hypervisor_host' && (
                   <span className="text-[11px] text-gray-400 dark:text-gray-500 shrink-0">
-                    {it.cpuCores || '?'} CPU / {it.ramGB || '?'} ГБ
+                    {it.cpuCores || '?'} CPU / {it.ramGB || '?'} Гб
                   </span>
                 )}
               </label>
@@ -330,7 +330,7 @@ export function ClusterForm({ cluster, branches, dataCenters, allEquipment, onCl
             {formData.noHosts && (
               <div className="grid grid-cols-2 gap-4 pl-6">
                 <DecimalInput label="CPU (ядер, суммарно)" value={manual.cpuCores} onChange={(v) => setManual((m) => ({ ...m, cpuCores: v }))} placeholder="Например: 64" min={1} />
-                <DecimalInput label="RAM (ГБ, суммарно)" value={manual.ramGB} onChange={(v) => setManual((m) => ({ ...m, ramGB: v }))} placeholder="Например: 256 или 128,5" min={0.001} />
+                <DecimalInput label="RAM (Гб, суммарно)" value={manual.ramGB} onChange={(v) => setManual((m) => ({ ...m, ramGB: v }))} placeholder="Например: 256 или 128,5" min={0.001} />
               </div>
             )}
 
@@ -353,7 +353,7 @@ export function ClusterForm({ cluster, branches, dataCenters, allEquipment, onCl
                   valueGB={manual.storageCapacityGB}
                   onChange={(gb) => setManual((m) => ({ ...m, storageCapacityGB: gb }))}
                   placeholder="Например: 48 или 12,5"
-                  hint="Объём хранится в системе в ГБ; выбирайте удобную единицу (КБ…ПБ)."
+                  hint="Объём указывается в Гб. Дробные значения — только через запятую."
                 />
               </div>
             )}

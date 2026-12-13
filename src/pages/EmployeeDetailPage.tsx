@@ -271,7 +271,7 @@ export function EmployeeDetailPage() {
                       </div>
                       <div className="grid grid-cols-2 gap-2 text-xs text-gray-600 dark:text-gray-400 mt-2">
                         <p>ОС: {vm.os}</p>
-                        <p>CPU: {vm.cpuCores} ядер, RAM: {vm.ramGB} ГБ</p>
+                        <p>CPU: {vm.cpuCores} ядер, RAM: {vm.ramGB} Гб</p>
                         {vm.networkInterfaces.map(ni => (
                           <div key={ni.id} className="flex items-center gap-1">
                             {ni.isPublic ? <Globe className="w-3 h-3 text-orange-500 dark:text-orange-400" /> : <Network className="w-3 h-3 text-gray-400 dark:text-gray-500" />}

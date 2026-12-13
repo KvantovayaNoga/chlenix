@@ -438,11 +438,10 @@ export function buildHostsWithoutCluster(
   return result.sort((a, b) => (a.host.name || '').localeCompare(b.host.name || ''));
 }
 
-/** Форматирование объёма: ГБ -> «ТБ» при >= 1024 ГБ. */
+/** Форматирование объёма: всегда в Гб (конвертация в ТБ убрана по требованию). */
 export function formatGB(gb: number): string {
   if (!gb) return '—';
-  if (gb >= 1024) return `${(gb / 1024).toFixed(gb % 1024 === 0 ? 0 : 1)} ТБ`;
-  return `${gb} ГБ`;
+  return `${gb} Гб`;
 }
 
 /** Процент использования для бейджа загрузки (переподписка > 100% помечается separately). */

@@ -2094,6 +2094,7 @@ function publicVM(vm: any): any {
     materiallyResponsibleEmployeeId: undefined,
     networkInterfaces: (vm.networkInterfaces || []).map((ni: any) => ({ ...ni, createdAt: isoDate(ni.createdAt), updatedAt: isoDate(ni.updatedAt) })),
     services: (vm.services || []).map((sv: any) => ({ ...sv, createdAt: isoDate(sv.createdAt), updatedAt: isoDate(sv.updatedAt) })),
+    databases: (vm.databases || []).map((db: any) => ({ ...db, createdAt: isoDate(db.createdAt), updatedAt: isoDate(db.updatedAt) })),
   };
 }
 
@@ -3057,6 +3058,7 @@ const vmInclude = {
   serviceResponsibleEmployee: true,
   networkInterfaces: true,
   services: true,
+  databases: true,
 } as const;
 
 // Кластер ВМ определяется автоматически по хост-серверу: ВМ размещается на
@@ -3354,6 +3356,27 @@ function parsePorts(v: unknown): { value?: string | null; error?: string } {
   return { value: uniq.join(', ') };
 }
 
+
+// Чекбокс «Наличие URL» у сервиса: массив [{url, description}].
+// undefined — поле не менялось; null/[] — URL убраны; иначе валидация и нормализация.
+function parseServiceUrls(v: unknown): { value?: any[] | null; error?: string } {
+  if (v === undefined) return {};
+  if (v === null) return { value: null };
+  if (!Array.isArray(v)) return { error: 'URL: ожидался список записей' };
+  const out: { url: string; description: string | null }[] = [];
+  for (const item of v) {
+    const urlRaw = typeof item?.url === 'string' ? item.url.trim() : '';
+    if (!urlRaw) continue; // пустые строки игнорируются (незаполненные поля формы)
+    if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/.+/.test(urlRaw) && !/^https?:\/\//i.test(urlRaw)) {
+      return { error: `Некорректный URL «${urlRaw}». Ожидается адрес вида https://example.com/path` };
+    }
+    if (urlRaw.length > 2000) return { error: 'URL слишком длинный (до 2000 символов)' };
+    const desc = typeof item?.description === 'string' ? item.description.trim() : '';
+    out.push({ url: urlRaw, description: desc || null });
+  }
+  return { value: out.length ? out : null };
+}
+
 // Services on VMs
 app.post('/api/virtual-machines/:vmId/services', authMiddleware, requireRole(SERVER_ROLES), async (c) => {
   const { vmId } = c.req.param();
@@ -3366,6 +3389,8 @@ app.post('/api/virtual-machines/:vmId/services', authMiddleware, requireRole(SER
   if (!parsed.success) return c.json({ error: 'Некорректные данные сервиса' }, 400);
   const ports = parsePorts((parsed.data as any).port);
   if (ports.error) return c.json({ error: ports.error }, 400);
+  const urls = parseServiceUrls((parsed.data as any).urls);
+  if (urls.error) return c.json({ error: urls.error }, 400);
 
   const currentUser = c.get('user');
   const vm = await prisma.virtualMachine.findUnique({ where: { id: vmId } });
@@ -3376,6 +3401,7 @@ app.post('/api/virtual-machines/:vmId/services', authMiddleware, requireRole(SER
       name: parsed.data.name,
       version: parsed.data.version ?? null,
       port: ports.value ?? null,
+      urls: (urls.value ?? null) as any,
       description: parsed.data.description ?? null,
       status: parsed.data.status ?? 'active',
       virtualMachineId: vmId,
@@ -3399,15 +3425,17 @@ app.put('/api/services/:id', authMiddleware, requireRole(SERVER_ROLES), async (c
   if (!parsed.success) return c.json({ error: 'Некорректные данные' }, 400);
   const ports = parsePorts((parsed.data as any).port);
   if (ports.error) return c.json({ error: ports.error }, 400);
+  const urls = parseServiceUrls((parsed.data as any).urls);
+  if (urls.error) return c.json({ error: urls.error }, 400);
 
   const currentUser = c.get('user');
   const old = await prisma.service.findUnique({ where: { id } });
   if (!old) return c.json({ error: 'Not found' }, 404);
 
-  const { port: _rawPort, ...restData } = parsed.data as any;
+  const { port: _rawPort, urls: _rawUrls, ...restData } = parsed.data as any;
   const service = await prisma.service.update({
     where: { id },
-    data: { ...restData, ...(ports.value !== undefined ? { port: ports.value } : {}), updatedById: currentUser.userId ?? undefined },
+    data: { ...restData, ...(ports.value !== undefined ? { port: ports.value } : {}), ...(urls.value !== undefined ? { urls: urls.value as any } : {}), updatedById: currentUser.userId ?? undefined },
   });
 
   await prisma.virtualMachine.update({ where: { id: old.virtualMachineId }, data: { updatedById: currentUser.userId ?? undefined } });
@@ -3424,6 +3452,76 @@ app.delete('/api/services/:id', authMiddleware, requireRole(SERVER_ROLES), async
   await prisma.service.delete({ where: { id } });
   await prisma.virtualMachine.update({ where: { id: old.virtualMachineId }, data: { updatedById: currentUser.userId ?? undefined } });
   await writeAudit(currentUser, 'delete', 'virtualmachine', old.virtualMachineId, '', `Удалён сервис "${old.name}"`, c.req.header('x-forwarded-for'));
+  return c.json({ success: true });
+});
+
+// ============================================================
+// СУБД на ВМ (по аналогии с сервисами; см. модель VmDatabase)
+// ============================================================
+const dbSchema = z.object({
+  name: z.string().min(1, 'Укажите название СУБД'),
+  version: z.string().optional().nullable(),
+  description: z.string().optional().nullable(),
+}).passthrough();
+
+app.post('/api/virtual-machines/:vmId/databases', authMiddleware, requireRole(SERVER_ROLES), async (c) => {
+  const { vmId } = c.req.param();
+  const parsed = dbSchema.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: 'Некорректные данные СУБД' }, 400);
+  const ports = parsePorts((parsed.data as any).port);
+  if (ports.error) return c.json({ error: ports.error }, 400);
+
+  const currentUser = c.get('user');
+  const vm = await prisma.virtualMachine.findUnique({ where: { id: vmId } });
+  if (!vm) return c.json({ error: 'ВМ не найдена' }, 404);
+
+  const database = await prisma.vmDatabase.create({
+    data: {
+      name: parsed.data.name,
+      version: parsed.data.version ?? null,
+      port: ports.value ?? null,
+      description: parsed.data.description ?? null,
+      virtualMachineId: vmId,
+      updatedById: currentUser.userId ?? undefined,
+    },
+  });
+
+  await prisma.virtualMachine.update({ where: { id: vmId }, data: { updatedById: currentUser.userId ?? undefined } });
+  await writeAudit(currentUser, 'create', 'virtualmachine', vmId, vm.name, `Добавлена СУБД "${database.name}"`, c.req.header('x-forwarded-for'));
+  return c.json(database, 201);
+});
+
+app.put('/api/vm-databases/:id', authMiddleware, requireRole(SERVER_ROLES), async (c) => {
+  const { id } = c.req.param();
+  const parsed = dbSchema.partial().safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: 'Некорректные данные' }, 400);
+  const ports = parsePorts((parsed.data as any).port);
+  if (ports.error) return c.json({ error: ports.error }, 400);
+
+  const currentUser = c.get('user');
+  const old = await prisma.vmDatabase.findUnique({ where: { id } });
+  if (!old) return c.json({ error: 'Not found' }, 404);
+
+  const { port: _rawPort, ...restData } = parsed.data as any;
+  const database = await prisma.vmDatabase.update({
+    where: { id },
+    data: { ...restData, ...(ports.value !== undefined ? { port: ports.value } : {}), updatedById: currentUser.userId ?? undefined },
+  });
+
+  await prisma.virtualMachine.update({ where: { id: old.virtualMachineId }, data: { updatedById: currentUser.userId ?? undefined } });
+  await writeAudit(currentUser, 'update', 'virtualmachine', old.virtualMachineId, '', `Изменена СУБД "${database.name}"`, c.req.header('x-forwarded-for'));
+  return c.json(database);
+});
+
+app.delete('/api/vm-databases/:id', authMiddleware, requireRole(SERVER_ROLES), async (c) => {
+  const { id } = c.req.param();
+  const currentUser = c.get('user');
+  const old = await prisma.vmDatabase.findUnique({ where: { id } });
+  if (!old) return c.json({ error: 'Not found' }, 404);
+
+  await prisma.vmDatabase.delete({ where: { id } });
+  await prisma.virtualMachine.update({ where: { id: old.virtualMachineId }, data: { updatedById: currentUser.userId ?? undefined } });
+  await writeAudit(currentUser, 'delete', 'virtualmachine', old.virtualMachineId, '', `Удалена СУБД "${old.name}"`, c.req.header('x-forwarded-for'));
   return c.json({ success: true });
 });
 

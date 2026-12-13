@@ -131,7 +131,7 @@ export function PhysicalServersPage() {
                   <div className="flex justify-between"><span className="text-gray-500 dark:text-gray-400">CPU:</span><span className="text-gray-800 dark:text-gray-200">{server.cpuCores} ядер</span></div>
                 )}
                 {roleHasResourceFields(server.serverRole) && !isCluster && server.ramGB != null && (
-                  <div className="flex justify-between"><span className="text-gray-500 dark:text-gray-400">RAM:</span><span className="text-gray-800 dark:text-gray-200">{server.ramGB} ГБ</span></div>
+                  <div className="flex justify-between"><span className="text-gray-500 dark:text-gray-400">RAM:</span><span className="text-gray-800 dark:text-gray-200">{server.ramGB} Гб</span></div>
                 )}
                 {roleHasResourceFields(server.serverRole) && !isCluster && server.diskGB != null && (
                   <div className="flex justify-between"><span className="text-gray-500 dark:text-gray-400">Диск:</span><span className="text-gray-800 dark:text-gray-200">{formatGB(server.diskGB)}</span></div>
@@ -166,7 +166,7 @@ export function PhysicalServersPage() {
                         <div className="flex justify-between"><span className="text-gray-500 dark:text-gray-400">Консолей управления:</span><span className="text-gray-800 dark:text-gray-200">{consoles.length}</span></div>
                       )}
                       {cpuSum > 0 && <div className="flex justify-between"><span className="text-gray-500 dark:text-gray-400">CPU (суммарно):</span><span className="text-gray-800 dark:text-gray-200">{cpuSum} ядер</span></div>}
-                      {ramSum > 0 && <div className="flex justify-between"><span className="text-gray-500 dark:text-gray-400">RAM (суммарно):</span><span className="text-gray-800 dark:text-gray-200">{ramSum} ГБ</span></div>}
+                      {ramSum > 0 && <div className="flex justify-between"><span className="text-gray-500 dark:text-gray-400">RAM (суммарно):</span><span className="text-gray-800 dark:text-gray-200">{ramSum} Гб</span></div>}
                       {diskSum > 0 && <div className="flex justify-between"><span className="text-gray-500 dark:text-gray-400">Ёмкость хранилища:</span><span className="text-gray-800 dark:text-gray-200">{formatGB(diskSum)}</span></div>}
                     </>
                   );
@@ -428,8 +428,8 @@ function ServerModal({ server, onClose, onSave, branches, dataCenters, allEquipm
             {roleHasResourceFields(isPlatform ? formData.serverRole : '') && (
               <>
                 <div><DecimalInput label="CPU (ядер)" value={formData.cpuCores} onChange={(v) => setFormData(p => ({ ...p, cpuCores: v }))} placeholder="Например: 32" min={1} /></div>
-                <div><DecimalInput label="RAM (ГБ)" value={formData.ramGB} onChange={(v) => setFormData(p => ({ ...p, ramGB: v }))} placeholder="Например: 128 или 64,5" min={0.001} /></div>
-                <div><StorageField label="Диск" valueGB={formData.diskGB} onChange={(gb) => setFormData(p => ({ ...p, diskGB: gb }))} placeholder="Например: 2000 или 12,5" hint="Объём хранится в ГБ; единица выбора (КБ…ПБ) — для удобства ввода." /></div>
+                <div><DecimalInput label="RAM (Гб)" value={formData.ramGB} onChange={(v) => setFormData(p => ({ ...p, ramGB: v }))} placeholder="Например: 128 или 64,5" min={0.001} /></div>
+                <div><StorageField label="Диск" valueGB={formData.diskGB} onChange={(gb) => setFormData(p => ({ ...p, diskGB: gb }))} placeholder="Например: 2000 или 12,5" hint="Объём указывается в Гб. Дробные значения — только через запятую." /></div>
               </>
             )}
             {/* Место размещения: выбор одновременно из справочника филиалов И ЦОД
@@ -542,7 +542,7 @@ function ServerModal({ server, onClose, onSave, branches, dataCenters, allEquipm
                       valueGB={formData.storageCapacityGB}
                       onChange={(gb) => setFormData(p => ({ ...p, storageCapacityGB: gb }))}
                       placeholder="Например: 48 или 12,5"
-                      hint="Объём хранится в системе в ГБ; выбирайте удобную единицу (КБ…ПБ). Дробные значения — только через запятую."
+                      hint="Объём указывается в Гб. Дробные значения — только через запятую."
                     />
                   </div>
                   {clustersList.length > 0 && (
