@@ -4,9 +4,9 @@ import { api } from '../api/client';
 import { useAuthStore } from '../store/authStore';
 import { useSearchParams } from '../router';
 import {
-  Cpu, Network, Globe, Plus, Edit, Trash2, X, Server, Activity, Search, Filter, Save, History,
+  Cpu, Network, Globe, Plus, Edit, Trash2, X, Server, Activity, Search, Filter, Save, History, Database, Link2,
 } from 'lucide-react';
-import type { VirtualMachine, NetworkInterface, Service, ServerRole, Equipment } from '../types';
+import type { VirtualMachine, NetworkInterface, Service, VmDatabase, ServerRole, Equipment } from '../types';
 import { serverRoleLabels, serverRoleOptions, hypervisorSuggestions, storageTypeLabels, storageProtocolLabels, roleHasResourceFields } from '../utils/virtualization';
 import { StorageField } from '../components/StorageField';
 import { DecimalInput } from '../components/DecimalInput';
@@ -64,7 +64,7 @@ const serviceStatusLabels = {
 };
 
 export function ServersPage() {
-  const { virtualMachines, equipment, employees, services, addVM, updateVM, deleteVM, addNetworkInterface, removeNetworkInterface, addService, updateService, deleteService, getVMsByHost, reloadVMs: refreshVMs, error } = useDataStore();
+  const { virtualMachines, equipment, employees, services, databases, addVM, updateVM, deleteVM, addNetworkInterface, removeNetworkInterface, addService, updateService, deleteService, addDatabase, updateDatabase, deleteDatabase, getVMsByHost, reloadVMs: refreshVMs, error } = useDataStore();
   // Права синхронизированы с бэкендом: все серверные эндпоинты (ВМ, интерфейсы,
   // сервисы) требуют SERVER_ROLES = admin | sysadmin; удаление ВМ — тоже SERVER_ROLES.
   const { canManageServers, isAdmin, users } = useAuthStore();
@@ -87,8 +87,10 @@ export function ServersPage() {
   const [historyVM, setHistoryVM] = useState<{ id: string; name: string } | null>(null);
   const [showAddInterfaceModal, setShowAddInterfaceModal] = useState(false);
   const [showAddServiceModal, setShowAddServiceModal] = useState(false);
+  const [showAddDatabaseModal, setShowAddDatabaseModal] = useState(false);
   const [editingInterface, setEditingInterface] = useState<NetworkInterface | null>(null);
   const [editingService, setEditingService] = useState<Service | null>(null);
+  const [editingDatabase, setEditingDatabase] = useState<VmDatabase | null>(null);
 
   // Актуальная версия выбранной ВМ из стора (обновляется сразу после mutations)
   const selectedVM = useMemo(
@@ -323,6 +325,7 @@ export function ServersPage() {
         {filteredVMs.map(vm => {
           const status = vmStatusLabels[vm.status];
           const vmServices = services.filter(s => s.virtualMachineId === vm.id);
+          const vmDatabases = databases.filter(d => d.virtualMachineId === vm.id);
           const publicIPs = vm.networkInterfaces.filter(ni => ni.isPublic);
           return (
             <div key={vm.id} onClick={() => setSelectedVM(vm)} className="bg-white dark:bg-gray-800 rounded-xl p-5 shadow-sm border border-gray-100 dark:border-gray-700 hover:border-indigo-300 dark:hover:border-indigo-600 hover:shadow-md transition-all cursor-pointer">
@@ -373,9 +376,20 @@ export function ServersPage() {
                   </div>
                 ))}
               </div>
+              {/* СУБД (приоритетнее сервисов — идут перед ними) */}
+              {vmDatabases.length > 0 && (
+                <div className="flex flex-wrap gap-2 pt-2 border-t border-gray-100 dark:border-gray-700">
+                  {vmDatabases.map(db => (
+                    <div key={db.id} className="flex items-center gap-1 px-2 py-1 rounded bg-emerald-100 dark:bg-emerald-900/30 text-xs">
+                      <Database className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
+                      <span className="text-gray-700 dark:text-gray-200">{db.name}{db.version ? ` v${db.version}` : ''}{parsePortList(db.port).length > 0 && `:${parsePortList(db.port).join(', ')}`}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
               {/* Services */}
               {vmServices.length > 0 && (
-                <div className="flex flex-wrap gap-2 pt-2 border-t border-gray-100 dark:border-gray-700">
+                <div className={`flex flex-wrap gap-2 pt-2 ${vmDatabases.length === 0 ? 'border-t border-gray-100 dark:border-gray-700' : ''}`}>
                   {vmServices.map(svc => {
                     const svcStatus = serviceStatusLabels[svc.status];
                     return (
@@ -1061,6 +1075,182 @@ function AddServiceModal({ onClose, onSave }: any) {
           <div className="flex justify-end gap-3 pt-4 border-t border-gray-700">
             <button type="button" onClick={onClose} disabled={saving} className="px-5 py-2.5 border border-gray-600 rounded-lg text-gray-300 hover:bg-gray-700 disabled:opacity-50">Отмена</button>
             <button type="submit" disabled={saving} className="px-5 py-2.5 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 disabled:opacity-60 disabled:cursor-not-allowed">{saving ? 'Сохранение…' : 'Добавить'}</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+// ============================================================
+// URL сервиса: чекбокс «Наличие URL» + динамический список полей
+// «URL» и «Описание» (добавлять можно сколько угодно записей).
+// Значение хранится как массив [{ url, description }] в поле Service.urls.
+// ============================================================
+interface UrlRow { url: string; description: string }
+
+function normalizeUrls(v: unknown): UrlRow[] {
+  if (!Array.isArray(v)) return [];
+  return v.map((x) => ({ url: String(x?.url ?? ''), description: String(x?.description ?? '') }));
+}
+
+function toPayloadUrls(rows: UrlRow[]): UrlRow[] | null {
+  const cleaned = rows
+    .map((r) => ({ url: r.url.trim(), description: r.description.trim() }))
+    .filter((r) => r.url !== '');
+  return cleaned.length ? cleaned : null;
+}
+
+const urlInputCls = 'flex-1 min-w-0 px-3 py-2 border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 text-gray-800 dark:text-gray-200 rounded-lg focus:ring-2 focus:ring-indigo-500 outline-none placeholder-gray-500 font-mono text-sm';
+
+function ServiceUrlsFields({ hasUrl, rows, onChange, submitted }: {
+  hasUrl: boolean;
+  rows: UrlRow[];
+  onChange: (next: { hasUrl: boolean; rows: UrlRow[] }) => void;
+  submitted: boolean;
+}) {
+  const setRow = (i: number, patch: Partial<UrlRow>) =>
+    onChange({ hasUrl, rows: rows.map((r, idx) => (idx === i ? { ...r, ...patch } : r)) });
+  return (
+    <div>
+      <label className="flex items-center gap-2 text-sm font-medium text-gray-300 cursor-pointer select-none">
+        <input
+          type="checkbox"
+          checked={hasUrl}
+          onChange={(e) => onChange({ hasUrl: e.target.checked, rows: e.target.checked && rows.length === 0 ? [{ url: '', description: '' }] : rows })}
+          className="w-4 h-4 rounded border-gray-500 text-indigo-600 focus:ring-indigo-500"
+        />
+        Наличие URL
+      </label>
+      {hasUrl && (
+        <div className="mt-2 space-y-2">
+          {rows.map((row, i) => (
+            <div key={i} className="space-y-1">
+              <div className="flex items-center gap-2">
+                <input type="text" value={row.url} onChange={(e) => setRow(i, { url: e.target.value })} className={urlInputCls} placeholder="https://example.com" title="Адрес вида https://example.com/path" />
+                <button type="button" onClick={() => onChange({ hasUrl, rows: rows.filter((_, idx) => idx !== i) })} className="text-red-400 hover:text-red-300 p-1 shrink-0" title="Удалить URL"><Trash2 className="w-4 h-4" /></button>
+              </div>
+              <input type="text" value={row.description} onChange={(e) => setRow(i, { description: e.target.value })} className="w-full px-3 py-2 border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 text-gray-800 dark:text-gray-200 rounded-lg focus:ring-2 focus:ring-indigo-500 outline-none placeholder-gray-500 text-sm" placeholder="Описание" />
+            </div>
+          ))}
+          <button type="button" onClick={() => onChange({ hasUrl, rows: [...rows, { url: '', description: '' }] })} className="text-sm text-indigo-400 hover:text-indigo-300 flex items-center gap-1"><Plus className="w-4 h-4" />Добавить URL</button>
+          {submitted && rows.some((r) => r.description.trim() !== '' && r.url.trim() === '') && (
+            <p className="text-xs text-red-400">Для записи с заполненным описанием укажите URL (или удалите строку).</p>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ============================================================
+// СУБД на ВМ (по аналогии с сервисами; отображаются перед сервисами)
+// ============================================================
+function DatabaseFields({ formData, setFormData, submitted, darkCls, errCls }: any) {
+  return (
+    <>
+      <div><label className="block text-sm font-medium text-gray-300 mb-1">Название *</label><input type="text" value={formData.name} onChange={(e) => setFormData((p: any) => ({ ...p, name: e.target.value }))} className={submitted && !String(formData.name ?? '').trim() ? errCls : darkCls} placeholder="PostgreSQL" />{submitted && !String(formData.name ?? '').trim() && <p className="text-xs text-red-400 mt-1">Укажите название — без него запись не найдётся в реестре.</p>}</div>
+      <div><label className="block text-sm font-medium text-gray-300 mb-1">Версия</label><input type="text" value={formData.version} onChange={(e) => setFormData((p: any) => ({ ...p, version: e.target.value }))} className={darkCls} placeholder="16.2" /></div>
+      <div><label className="block text-sm font-medium text-gray-300 mb-1">Порт(ы)</label><input type="text" inputMode="numeric" title="Номера портов через запятую, например: 5432" value={formData.port ?? ''} onChange={(e) => setFormData((p: any) => ({ ...p, port: e.target.value.trim() === '' ? null : e.target.value }))} className={darkCls} placeholder="5432" /></div>
+      <div><label className="block text-sm font-medium text-gray-300 mb-1">Описание</label><textarea value={formData.description} onChange={(e) => setFormData((p: any) => ({ ...p, description: e.target.value }))} className={darkCls} rows={2} /></div>
+    </>
+  );
+}
+
+function AddDatabaseModal({ onClose, onSave }: any) {
+  const [formData, setFormData] = useState({ name: '', version: '', port: null as string | null, description: '' });
+  const [submitted, setSubmitted] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const darkCls = 'w-full px-3 py-2 border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 text-gray-800 dark:text-gray-200 rounded-lg focus:ring-2 focus:ring-indigo-500 outline-none placeholder-gray-500';
+  const errCls = 'w-full px-3 py-2 border border-red-400 dark:border-red-600 bg-white dark:bg-gray-700 text-gray-800 dark:text-gray-200 rounded-lg focus:ring-2 focus:ring-red-400 outline-none placeholder-gray-500';
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSubmitted(true);
+    setSaveError(null);
+    if (!String(formData.name ?? '').trim()) return;
+    setSaving(true);
+    try {
+      const ok = await onSave(formData);
+      if (ok === false) {
+        setSaveError('Не удалось сохранить: сервер отклонил запрос. Окно осталось открытым — введённые данные сохранены в форме.');
+        return;
+      }
+      onClose();
+    } catch {
+      setSaveError('Ошибка соединения. Изменения НЕ сохранены — попробуйте ещё раз.');
+    } finally {
+      setSaving(false);
+    }
+  };
+  return (
+    <div className="modal-root fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
+      <div className="bg-gray-800 rounded-2xl w-full max-w-md border border-gray-700" onClick={(e) => e.stopPropagation()}>
+        <div className="flex items-center justify-between p-6 border-b border-gray-700">
+          <h2 className="text-xl font-bold text-gray-200">Добавить СУБД</h2>
+          <button onClick={onClose} className="text-gray-400 hover:text-gray-300"><X className="w-6 h-6" /></button>
+        </div>
+        <form onSubmit={handleSubmit} className="p-6 space-y-4">
+          <DatabaseFields formData={formData} setFormData={setFormData} submitted={submitted} darkCls={darkCls} errCls={errCls} />
+          {saveError && submitted && (
+            <div className="rounded-lg border border-red-400/60 bg-red-950/40 px-4 py-3 text-sm text-red-300">{saveError}</div>
+          )}
+          <div className="flex justify-end gap-3 pt-4 border-t border-gray-700">
+            <button type="button" onClick={onClose} disabled={saving} className="px-5 py-2.5 border border-gray-600 rounded-lg text-gray-300 hover:bg-gray-700 disabled:opacity-50">Отмена</button>
+            <button type="submit" disabled={saving} className="px-5 py-2.5 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 disabled:opacity-60 disabled:cursor-not-allowed">{saving ? 'Сохранение…' : 'Добавить'}</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+function EditDatabaseModal({ database: db, onClose, onSave }: any) {
+  const [formData, setFormData] = useState({
+    name: db?.name || '',
+    version: db?.version || '',
+    port: db?.port != null ? String(db.port) : null as string | null,
+    description: db?.description || '',
+  });
+  const [submitted, setSubmitted] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const darkCls = 'w-full px-3 py-2 border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 text-gray-800 dark:text-gray-200 rounded-lg focus:ring-2 focus:ring-indigo-500 outline-none placeholder-gray-500';
+  const errCls = 'w-full px-3 py-2 border border-red-400 dark:border-red-600 bg-white dark:bg-gray-700 text-gray-800 dark:text-gray-200 rounded-lg focus:ring-2 focus:ring-red-400 outline-none placeholder-gray-500';
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSubmitted(true);
+    setSaveError(null);
+    if (!String(formData.name ?? '').trim()) return;
+    setSaving(true);
+    try {
+      const ok = await onSave(formData);
+      if (ok === false) {
+        setSaveError('Не удалось сохранить: сервер отклонил запрос. Окно осталось открытым — введённые данные сохранены в форме.');
+        return;
+      }
+      onClose();
+    } catch {
+      setSaveError('Ошибка соединения. Изменения НЕ сохранены — попробуйте ещё раз.');
+    } finally {
+      setSaving(false);
+    }
+  };
+  return (
+    <div className="modal-root fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
+      <div className="bg-gray-800 rounded-2xl w-full max-w-md border border-gray-700" onClick={(e) => e.stopPropagation()}>
+        <div className="flex items-center justify-between p-6 border-b border-gray-700">
+          <h2 className="text-xl font-bold text-gray-200">Редактировать СУБД</h2>
+          <button onClick={onClose} className="text-gray-400 hover:text-gray-300"><X className="w-6 h-6" /></button>
+        </div>
+        <form onSubmit={handleSubmit} className="p-6 space-y-4">
+          <DatabaseFields formData={formData} setFormData={setFormData} submitted={submitted} darkCls={darkCls} errCls={errCls} />
+          {saveError && submitted && (
+            <div className="rounded-lg border border-red-400/60 bg-red-950/40 px-4 py-3 text-sm text-red-300">{saveError}</div>
+          )}
+          <div className="flex justify-end gap-3 pt-4 border-t border-gray-700">
+            <button type="button" onClick={onClose} disabled={saving} className="px-5 py-2.5 border border-gray-600 rounded-lg text-gray-300 hover:bg-gray-700 disabled:opacity-50">Отмена</button>
+            <button type="submit" disabled={saving} className="px-5 py-2.5 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 disabled:opacity-60 disabled:cursor-not-allowed">{saving ? 'Сохранение…' : 'Сохранить'}</button>
           </div>
         </form>
       </div>

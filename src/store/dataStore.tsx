@@ -9,7 +9,7 @@ import type { ReactNode } from 'react';
 import { api, setToken } from '../api/client';
 import { useAuthStore, registerDataChangedNotifier } from './authStore';
 import type {
-  Employee, Equipment, VirtualMachine, Service, User,
+  Employee, Equipment, VirtualMachine, Service, VmDatabase, User,
   AuditLogEntry, Department, Position, Branch, DataCenter, Organization, DashboardStats,
   ActivityType, CustomDirectory,
 } from '../types';
@@ -46,6 +46,7 @@ interface DataState {
   equipment: Equipment[];
   virtualMachines: VirtualMachine[];
   services: Service[];
+  databases: VmDatabase[];
   auditLog: AuditLogEntry[];
   loaded: boolean;
   loading: boolean;
@@ -131,6 +132,12 @@ interface DataState {
   deleteService: (id: string) => Promise<boolean>;
   getServicesByVM: (vmId: string) => Service[];
 
+  // СУБД на ВМ
+  addDatabase: (data: Partial<VmDatabase> & Record<string, unknown>) => Promise<boolean>;
+  updateDatabase: (id: string, data: Partial<VmDatabase>) => Promise<boolean>;
+  deleteDatabase: (id: string) => Promise<boolean>;
+  getDatabasesByVM: (vmId: string) => VmDatabase[];
+
   // Stats
   getDashboardStats: () => DashboardStats;
 }
@@ -149,6 +156,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
   const [equipment, setEquipment] = useState<Equipment[]>([]);
   const [virtualMachines, setVirtualMachines] = useState<VirtualMachine[]>([]);
   const [services, setServices] = useState<Service[]>([]);
+  const [databases, setDatabases] = useState<VmDatabase[]>([]);
   const [auditLog, setAuditLog] = useState<AuditLogEntry[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -163,8 +171,8 @@ export function DataProvider({ children }: { children: ReactNode }) {
   currentUserRef.current = currentUser;
 
   // Актуальные списки для «геттеров» без пересоздания контекста
-  const ref = useRef({ organizations, departments, positions, activityTypes, customDirectories, branches, dataCenters, employees, equipment, virtualMachines, services });
-  ref.current = { organizations, departments, positions, activityTypes, customDirectories, branches, dataCenters, employees, equipment, virtualMachines, services };
+  const ref = useRef({ organizations, departments, positions, activityTypes, customDirectories, branches, dataCenters, employees, equipment, virtualMachines, services, databases });
+  ref.current = { organizations, departments, positions, activityTypes, customDirectories, branches, dataCenters, employees, equipment, virtualMachines, services, databases };
 
   const loadPromiseRef = useRef<Promise<void> | null>(null);
   // Глобальный монотонный номер загрузки: любой ответ запроса, начатого раньше
@@ -200,6 +208,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
     const vms = await api.get<VirtualMachine[]>('/virtual-machines');
     setVirtualMachines(vms);
     setServices(vms.flatMap((vm) => vm.services || []));
+    setDatabases(vms.flatMap((vm) => vm.databases || []));
   }, []);
 
   const run = useCallback(async (fn: () => Promise<unknown>): Promise<boolean> => {
@@ -273,6 +282,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
         setEquipment(visibleEq);
         setVirtualMachines(vms);
         setServices(vms.flatMap((vm) => vm.services || []));
+        setDatabases(vms.flatMap((vm) => vm.databases || []));
         setAuditLog(logs);
         setLoaded(true);
         setError(null);
@@ -548,6 +558,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
     await api.delete(`/virtual-machines/${id}`);
     setVirtualMachines((prev) => prev.filter((v) => v.id !== id));
     setServices((prev) => prev.filter((sv) => sv.virtualMachineId !== id));
+    setDatabases((prev) => prev.filter((db) => db.virtualMachineId !== id));
   }), [run]);
   const getVMById = useCallback((id: string) => ref.current.virtualMachines.find((v) => v.id === id), []);
   const getVMsByHost = useCallback((hostId: string) => ref.current.virtualMachines.filter((v) => v.hostServerId === hostId), []);
@@ -579,6 +590,22 @@ export function DataProvider({ children }: { children: ReactNode }) {
     await reloadVMs();
   }), [run, reloadVMs]);
   const getServicesByVM = useCallback((vmId: string) => ref.current.services.filter((s) => s.virtualMachineId === vmId), []);
+
+  // ---------- СУБД на ВМ ----------
+  const addDatabase = useCallback((data: Partial<VmDatabase> & Record<string, unknown>) => run(async () => {
+    const vmId = data.virtualMachineId as string;
+    await api.post(`/virtual-machines/${vmId}/databases`, data);
+    await reloadVMs();
+  }), [run, reloadVMs]);
+  const updateDatabase = useCallback((id: string, data: Partial<VmDatabase>) => run(async () => {
+    await api.put(`/vm-databases/${id}`, data);
+    await reloadVMs();
+  }), [run, reloadVMs]);
+  const deleteDatabase = useCallback((id: string) => run(async () => {
+    await api.delete(`/vm-databases/${id}`);
+    await reloadVMs();
+  }), [run, reloadVMs]);
+  const getDatabasesByVM = useCallback((vmId: string) => ref.current.databases.filter((d) => d.virtualMachineId === vmId), []);
 
   // ---------- Stats ----------
   const getDashboardStats = useCallback((): DashboardStats => {
@@ -618,7 +645,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
 
   const value = useMemo<DataState>(() => ({
     organizations, departments, positions, activityTypes, customDirectories, branches, dataCenters, employees, equipment,
-    virtualMachines, services, auditLog, loaded, loading, error, dataRevision,
+    virtualMachines, services, databases, auditLog, loaded, loading, error, dataRevision,
     loadAll, clearError, reloadVMs,
     addOrganization, updateOrganization, deleteOrganization, getOrganizationById, getCurrentUserOrganization,
     addDepartment, updateDepartment, deleteDepartment,
@@ -633,10 +660,11 @@ export function DataProvider({ children }: { children: ReactNode }) {
     addVM, updateVM, deleteVM, getVMById, getVMsByHost, getVMsByResponsible,
     addNetworkInterface, removeNetworkInterface,
     addService, updateService, deleteService, getServicesByVM,
+    addDatabase, updateDatabase, deleteDatabase, getDatabasesByVM,
     getDashboardStats,
   }), [
     organizations, departments, positions, activityTypes, customDirectories, branches, dataCenters, employees, equipment,
-    virtualMachines, services, auditLog, loaded, loading, error, dataRevision,
+    virtualMachines, services, databases, auditLog, loaded, loading, error, dataRevision,
     loadAll, clearError, reloadVMs,
     addOrganization, updateOrganization, deleteOrganization, getOrganizationById, getCurrentUserOrganization,
     addDepartment, updateDepartment, deleteDepartment,
@@ -651,6 +679,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
     addVM, updateVM, deleteVM, getVMById, getVMsByHost, getVMsByResponsible,
     addNetworkInterface, removeNetworkInterface,
     addService, updateService, deleteService, getServicesByVM,
+    addDatabase, updateDatabase, deleteDatabase, getDatabasesByVM,
     getDashboardStats,
   ]);
 
@@ -674,6 +703,7 @@ const EMPTY_DATA_STATE: DataState = {
   equipment: [],
   virtualMachines: [],
   services: [],
+  databases: [],
   auditLog: [],
   loaded: false,
   loading: false,
@@ -729,6 +759,10 @@ const EMPTY_DATA_STATE: DataState = {
   updateService: asyncNoop as unknown as DataState['updateService'],
   deleteService: asyncNoop as unknown as DataState['deleteService'],
   getServicesByVM: (() => []) as unknown as DataState['getServicesByVM'],
+  addDatabase: asyncNoop as unknown as DataState['addDatabase'],
+  updateDatabase: asyncNoop as unknown as DataState['updateDatabase'],
+  deleteDatabase: asyncNoop as unknown as DataState['deleteDatabase'],
+  getDatabasesByVM: (() => []) as unknown as DataState['getDatabasesByVM'],
   getDashboardStats: (() => ({
     totalEmployees: 0, activeEmployees: 0, totalEquipment: 0, assignedEquipment: 0,
     totalServers: 0, onlineServers: 0, offlineServers: 0, totalVMs: 0, runningVMs: 0,

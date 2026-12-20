@@ -393,9 +393,16 @@ export interface VirtualMachine {
   updatedBy: string | null;
   history?: HistoryEntry[];
   services?: Service[];
+  databases?: VmDatabase[];
 }
 
 // Сервис/middleware на виртуальной машине
+// Запись URL сервиса: адрес + необязательное описание (чекбокс «Наличие URL»).
+export interface ServiceUrl {
+  url: string;
+  description?: string | null;
+}
+
 export interface Service {
   id: string;
   virtualMachineId: string;
@@ -405,10 +412,26 @@ export interface Service {
   // например "80, 443" (nginx). Старые числовые значения совместимы на чтение.
   port: string | number | null;
   description: string;
+  // Список URL сервиса (может быть пуст/отсутствовать — чекбокс снят).
+  urls?: ServiceUrl[] | null;
   status: 'active' | 'inactive' | 'maintenance';
   createdAt: string;
   updatedAt: string;
   updatedBy: string | null;
+}
+
+// СУБД, размещённая на виртуальной машине. Отображается в карточке ВМ
+// перед сервисами (СУБД приоритетнее сервисов).
+export interface VmDatabase {
+  id: string;
+  virtualMachineId: string;
+  name: string;
+  version?: string | null;
+  port?: string | null;
+  description?: string | null;
+  createdAt: string;
+  updatedAt: string;
+  updatedBy?: string | null;
 }
 
 // Разбирает поле порта сервиса (строка "80, 443", число или null) в массив чисел.
