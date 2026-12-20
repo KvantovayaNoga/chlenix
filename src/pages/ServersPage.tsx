@@ -426,6 +426,10 @@ export function ServersPage() {
           isAdmin={isAdmin()} 
           employees={employees} 
           services={services.filter(s => s.virtualMachineId === selectedVM.id)} 
+          databases={databases.filter(d => d.virtualMachineId === selectedVM.id)}
+          onAddDatabase={() => setShowAddDatabaseModal(true)}
+          onEditDatabase={(db) => setEditingDatabase(db)}
+          onDeleteDatabase={(dbId) => { deleteDatabase(dbId); }}
           onAddInterface={() => setShowAddInterfaceModal(true)} 
           onEditInterface={(iface) => setEditingInterface(iface)}
           onRemoveInterface={(ifaceId) => { void removeNetworkInterface(selectedVM.id, ifaceId); }} 
@@ -497,6 +501,20 @@ export function ServersPage() {
         />
       )}
 
+      {/* Add Database Modal */}
+      {showAddDatabaseModal && selectedVM && (
+        <AddDatabaseModal onClose={() => setShowAddDatabaseModal(false)} onSave={async (data) => { const ok = await addDatabase({ ...data, virtualMachineId: selectedVM.id }); return ok !== false; }} />
+      )}
+
+      {/* Edit Database Modal */}
+      {editingDatabase && (
+        <EditDatabaseModal
+          database={editingDatabase}
+          onClose={() => setEditingDatabase(null)}
+          onSave={async (data) => { const ok = await updateDatabase(editingDatabase.id, data); return ok !== false; }}
+        />
+      )}
+
       {/* Полная история изменений ВМ — открывается КНОПКОЙ «История изменений»
           на карточке ВМ (раньше кнопка ошибочно открывала саму карточку ВМ).
           История подгружается с сервера (GET /virtual-machines/:id/history)
@@ -523,7 +541,7 @@ function VMHistoryModal({ vmId, vmName, onClose }: { vmId: string; vmName: strin
 // admin и materially_responsible (canEdit), удаление самой ВМ — только admin.
 // Экспортируется: модалка переиспользуется на странице «Обзор» (DashboardPage)
 // для просмотра ВМ из блока «Последние виртуальные машины».
-export function VMDetailModal({ vm, onClose, canEdit, isAdmin, employees, services, onAddInterface: onAddInterfaceProp, onEditInterface: onEditInterfaceProp, onRemoveInterface, onAddService: onAddServiceProp, onEditService: onEditServiceProp, onDeleteService, getEmployeeName, getServerName, getClusterName, getVmClusterName, getUserName }: any) {
+export function VMDetailModal({ vm, onClose, canEdit, isAdmin, employees, services, databases = [], onAddDatabase, onEditDatabase, onDeleteDatabase, onAddInterface: onAddInterfaceProp, onEditInterface: onEditInterfaceProp, onRemoveInterface, onAddService: onAddServiceProp, onEditService: onEditServiceProp, onDeleteService, getEmployeeName, getServerName, getClusterName, getVmClusterName, getUserName }: any) {
   // Собственные вложенные модалки редактирования интерфейса/сервиса и добавления
   // интерфейса/сервиса: позволяют открывать модалку ВМ на любой странице
   // (например, «Обзор») без подключения внешнего состояния вызывающей страницы.
@@ -532,11 +550,15 @@ export function VMDetailModal({ vm, onClose, canEdit, isAdmin, employees, servic
   const [localAddService, setLocalAddService] = useState(false);
   const [localEditInterface, setLocalEditInterface] = useState<NetworkInterface | null>(null);
   const [localEditService, setLocalEditService] = useState<Service | null>(null);
+  const [localAddDatabase, setLocalAddDatabase] = useState(false);
+  const [localEditDatabase, setLocalEditDatabase] = useState<VmDatabase | null>(null);
 
   const handleAddInterface = () => (onAddInterfaceProp ? onAddInterfaceProp() : setLocalAddInterface(true));
   const handleAddService = () => (onAddServiceProp ? onAddServiceProp() : setLocalAddService(true));
   const handleEditInterface = (iface: NetworkInterface) => (onEditInterfaceProp ? onEditInterfaceProp(iface) : setLocalEditInterface(iface));
   const handleEditService = (svc: Service) => (onEditServiceProp ? onEditServiceProp(svc) : setLocalEditService(svc));
+  const handleAddDatabase = () => (onAddDatabase ? onAddDatabase() : setLocalAddDatabase(true));
+  const handleEditDatabase = (db: VmDatabase) => (onEditDatabase ? onEditDatabase(db) : setLocalEditDatabase(db));
 
   // Если вызывающая страница не передала обработчики удаления (например, «Обзор»),
   // удаляем через стор — изменения сразу отражаются в списке.
@@ -547,6 +569,10 @@ export function VMDetailModal({ vm, onClose, canEdit, isAdmin, employees, servic
   const handleDeleteService = (svcId: string) => {
     if (onDeleteService) { onDeleteService(svcId); return; }
     void store.deleteService(svcId);
+  };
+  const handleDeleteDatabase = (dbId: string) => {
+    if (onDeleteDatabase) { onDeleteDatabase(dbId); return; }
+    void store.deleteDatabase(dbId);
   };
 
   // Карточка ВМ — read-only окно: закрывается кликом по фону.
@@ -597,6 +623,30 @@ export function VMDetailModal({ vm, onClose, canEdit, isAdmin, employees, servic
                     <div className="flex items-center gap-2">
                       <button onClick={() => handleEditInterface(ni)} className="text-indigo-400 hover:text-indigo-300"><Edit className="w-4 h-4" /></button>
                       <button onClick={() => handleRemoveInterface(ni.id)} className="text-red-400 hover:text-red-300"><Trash2 className="w-4 h-4" /></button>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* СУБД: отображаются ниже карточки ВМ перед сервисами (приоритетнее) */}
+          <div>
+            <div className="flex items-center justify-between mb-3">
+              <h3 className="font-semibold text-gray-200 flex items-center gap-2"><Database className="w-5 h-5" />СУБД ({databases.length})</h3>
+              {canEdit && <button onClick={handleAddDatabase} className="text-sm text-indigo-400 hover:text-indigo-300 flex items-center gap-1"><Plus className="w-4 h-4" />Добавить</button>}
+            </div>
+            <div className="space-y-2">
+              {databases.map((db: VmDatabase) => (
+                <div key={db.id} className="flex items-center justify-between p-3 bg-gray-100 dark:bg-gray-700 rounded-lg">
+                  <div>
+                    <p className="font-medium text-gray-200">{db.name} <span className="text-sm text-gray-400">v{db.version}</span></p>
+                    <p className="text-xs text-gray-400">{db.description} {parsePortList(db.port).length > 0 && `• Порты: ${parsePortList(db.port).join(', ')}`}</p>
+                  </div>
+                  {canEdit && (
+                    <div className="flex items-center gap-2">
+                      <button onClick={() => handleEditDatabase(db)} className="text-indigo-400 hover:text-indigo-300"><Edit className="w-4 h-4" /></button>
+                      <button onClick={() => handleDeleteDatabase(db.id)} className="text-red-400 hover:text-red-300"><Trash2 className="w-4 h-4" /></button>
                     </div>
                   )}
                 </div>
@@ -670,6 +720,16 @@ export function VMDetailModal({ vm, onClose, canEdit, isAdmin, employees, servic
           service={localEditService}
           onClose={() => setLocalEditService(null)}
           onSave={async (data: any) => { const ok = await store.updateService(localEditService.id, data); return ok !== false; }}
+        />
+      )}
+      {localAddDatabase && (
+        <AddDatabaseModal onClose={() => setLocalAddDatabase(false)} onSave={async (data: any) => { const ok = await store.addDatabase({ ...data, virtualMachineId: vm.id }); return ok !== false; }} />
+      )}
+      {localEditDatabase && (
+        <EditDatabaseModal
+          database={localEditDatabase}
+          onClose={() => setLocalEditDatabase(null)}
+          onSave={async (data: any) => { const ok = await store.updateDatabase(localEditDatabase.id, data); return ok !== false; }}
         />
       )}
     </>
@@ -950,6 +1010,9 @@ function EditInterfaceModal({ interface: iface, onClose, onSave }: any) {
 }
 
 function EditServiceModal({ service: svc, onClose, onSave }: any) {
+  // Чекбокс «Наличие URL»: при активации появляются поля URL + Описание (можно много).
+  const [hasUrl, setHasUrl] = useState(() => Array.isArray(svc?.urls) && svc.urls.length > 0);
+  const [urlRows, setUrlRows] = useState<UrlRow[]>(() => normalizeUrls(svc?.urls));
   const [formData, setFormData] = useState({ 
     name: svc?.name || '', 
     version: svc?.version || '', 
@@ -973,9 +1036,10 @@ function EditServiceModal({ service: svc, onClose, onSave }: any) {
     setSubmitted(true);
     setSaveError(null);
     if (missing.length > 0) return; // окно остаётся открытым, показаны подсказки
+    if (hasUrl && urlRows.some((r) => r.description.trim() !== '' && r.url.trim() === '')) return;
     setSaving(true);
     try {
-      const ok = await onSave(formData);
+      const ok = await onSave({ ...formData, urls: hasUrl ? toPayloadUrls(urlRows) : null });
       if (ok === false) {
         setSaveError('Не удалось сохранить: сервер отклонил запрос. Окно осталось открытым — введённые данные сохранены в форме.');
         return;
@@ -1007,6 +1071,7 @@ function EditServiceModal({ service: svc, onClose, onSave }: any) {
             </select>
           </div>
           <div><label className="block text-sm font-medium text-gray-300 mb-1">Описание</label><textarea value={formData.description} onChange={(e) => setFormData(p => ({ ...p, description: e.target.value }))} className="w-full px-3 py-2 border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 text-gray-800 dark:text-gray-200 rounded-lg focus:ring-2 focus:ring-indigo-500 outline-none placeholder-gray-500" rows={2} /></div>
+          <ServiceUrlsFields hasUrl={hasUrl} rows={urlRows} onChange={({ hasUrl: h, rows }) => { setHasUrl(h); setUrlRows(rows); }} submitted={submitted} />
           {(saveError || missing.length > 0) && submitted && (
             <div className="rounded-lg border border-red-400/60 bg-red-950/40 px-4 py-3 text-sm text-red-300">
               {saveError ?? ('Не заполнены обязательные поля: ' + missing.join(' '))}
@@ -1023,6 +1088,9 @@ function EditServiceModal({ service: svc, onClose, onSave }: any) {
 }
 
 function AddServiceModal({ onClose, onSave }: any) {
+  // Чекбокс «Наличие URL»: при активации появляются поля URL + Описание (можно много).
+  const [hasUrl, setHasUrl] = useState(false);
+  const [urlRows, setUrlRows] = useState<UrlRow[]>([]);
   const [formData, setFormData] = useState({ name: '', version: '', port: null as string | null, description: '', status: 'active' as const });
   // п.5: внутренняя проверка обязательных полей + закрытие окна только при
   // реальном сохранении сущности; при ошибке — инлайн-подсказка в общем стиле.
@@ -1040,9 +1108,10 @@ function AddServiceModal({ onClose, onSave }: any) {
     setSubmitted(true);
     setSaveError(null);
     if (missing.length > 0) return; // окно остаётся открытым, показаны подсказки
+    if (hasUrl && urlRows.some((r) => r.description.trim() !== '' && r.url.trim() === '')) return;
     setSaving(true);
     try {
-      const ok = await onSave(formData);
+      const ok = await onSave({ ...formData, urls: hasUrl ? toPayloadUrls(urlRows) : null });
       if (ok === false) {
         setSaveError('Не удалось сохранить: сервер отклонил запрос. Окно осталось открытым — введённые данные сохранены в форме.');
         return;
@@ -1067,6 +1136,7 @@ function AddServiceModal({ onClose, onSave }: any) {
           <div><label className="block text-sm font-medium text-gray-300 mb-1">Версия</label><input type="text" value={formData.version} onChange={(e) => setFormData(p => ({ ...p, version: e.target.value }))} className="w-full px-3 py-2 border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 text-gray-800 dark:text-gray-200 rounded-lg focus:ring-2 focus:ring-indigo-500 outline-none placeholder-gray-500" placeholder="1.24.0" /></div>
           <div><label className="block text-sm font-medium text-gray-300 mb-1">Порт(ы)</label><input type="text" inputMode="numeric" title="Номера портов через запятую, например: 80, 443" value={formData.port ?? ''} onChange={(e) => setFormData(p => ({ ...p, port: e.target.value.trim() === '' ? null : e.target.value }))} className="w-full px-3 py-2 border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 text-gray-800 dark:text-gray-200 rounded-lg focus:ring-2 focus:ring-indigo-500 outline-none placeholder-gray-500" placeholder="80, 443" /></div>
           <div><label className="block text-sm font-medium text-gray-300 mb-1">Описание</label><textarea value={formData.description} onChange={(e) => setFormData(p => ({ ...p, description: e.target.value }))} className="w-full px-3 py-2 border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 text-gray-800 dark:text-gray-200 rounded-lg focus:ring-2 focus:ring-indigo-500 outline-none placeholder-gray-500" rows={2} /></div>
+          <ServiceUrlsFields hasUrl={hasUrl} rows={urlRows} onChange={({ hasUrl: h, rows }) => { setHasUrl(h); setUrlRows(rows); }} submitted={submitted} />
           {(saveError || missing.length > 0) && submitted && (
             <div className="rounded-lg border border-red-400/60 bg-red-950/40 px-4 py-3 text-sm text-red-300">
               {saveError ?? ('Не заполнены обязательные поля: ' + missing.join(' '))}
