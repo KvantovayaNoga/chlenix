@@ -43,6 +43,10 @@ export interface User {
   emailVerifiedAt?: string | null;
   // Добровольная двухфакторная аутентификация по e-mail
   twoFactorEnabled?: boolean;
+  /** true — смена данных/e-mail ожидает подтверждения 6-значным кодом из письма */
+  emailChangePending?: boolean;
+  /** Новый e-mail, на который отправлен код подтверждения смены адреса */
+  pendingEmail?: string | null;
   organizationId?: string | null; // Активная организация пользователя (последняя сессия)
   organizationName?: string | null; // Название актуальной организации
   organizations?: UserOrganizationRef[]; // Все организации, в которых состоит пользователь

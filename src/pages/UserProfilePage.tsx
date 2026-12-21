@@ -1,6 +1,6 @@
 import { useParams, useNavigate } from '../router';
 import { useAuthStore } from '../store/authStore';
-import { ArrowLeft, Mail, Shield, Calendar, Edit, User as UserIcon, Upload, X } from 'lucide-react';
+import { ArrowLeft, Mail, Shield, Calendar, Edit, User as UserIcon, Upload, X, KeyRound, RefreshCw, Smartphone } from 'lucide-react';
 import { useState, useRef, useEffect } from 'react';
 import { AvatarUpload } from '../components/AvatarUpload';
 import { AvatarCropper } from '../components/AvatarCropper';
@@ -16,12 +16,19 @@ const roleLabels = {
 export function UserProfilePage() {
   const { id } = useParams();
   const navigate = useNavigate();
-  const { users, currentUser, updateUser, refreshUsers } = useAuthStore();
+  const { users, currentUser, updateUser, refreshUsers, confirmProfile, resendProfileCode, confirmUserEmail, resendUserEmailCode, setTwoFactor } = useAuthStore();
   const [isEditing, setIsEditing] = useState(false);
   const [editData, setEditData] = useState({ fullName: '', email: '', password: '', avatar: '' });
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [cropImage, setCropImage] = useState<string | null>(null);
   const [showCropModal, setShowCropModal] = useState(false);
+  // Подтверждение смены данных/e-mail: 6-значный код из письма (без ссылок)
+  const [pendingCode, setPendingCode] = useState('');
+  const [pendingBusy, setPendingBusy] = useState(false);
+  const [pendingMsg, setPendingMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  // 2FA
+  const [twoFaBusy, setTwoFaBusy] = useState(false);
+  const [twoFaMsg, setTwoFaMsg] = useState<string | null>(null);
 
   const user = users.find(u => u.id === id);
 
@@ -53,8 +60,63 @@ export function UserProfilePage() {
     if (editData.password) {
       updates.password = editData.password;
     }
-    updateUser(user.id, updates);
+    const res = updateUser(user.id, updates);
+    // Смена e-mail подтверждается кодом — показываем сообщение сразу (результат
+    // синхронизируется с currentUser в authStore, баннер ниже появится сам).
+    void Promise.resolve(res).then((r: any) => {
+      if (r?.success && r?.data?.emailChangePending) {
+        setPendingMsg({ kind: 'ok', text: r.data.message || 'Код подтверждения отправлен на новый адрес' });
+      } else if (!r?.success && r?.error) {
+        setPendingMsg({ kind: 'err', text: r.error });
+      }
+    });
     setIsEditing(false);
+  };
+
+  // --- Подтверждение смены данных/e-mail 6-значным кодом из письма ---
+  const isSelf = currentUser?.id === user.id;
+  const showPendingBanner = !!user.emailChangePending && canEdit;
+  const pendingEmail = user.pendingEmail || currentUser?.pendingEmail;
+
+  const applyPendingCode = async () => {
+    if (!/^\d{6}$/.test(pendingCode.trim())) {
+      setPendingMsg({ kind: 'err', text: 'Введите 6-значный цифровой код из письма' });
+      return;
+    }
+    setPendingBusy(true);
+    setPendingMsg(null);
+    const res = isSelf
+      ? await confirmProfile(pendingCode.trim())
+      : await confirmUserEmail(user.id, pendingCode.trim());
+    setPendingBusy(false);
+    if (res.success) {
+      setPendingCode('');
+      setPendingMsg({ kind: 'ok', text: 'Изменения профиля подтверждены' });
+    } else {
+      setPendingMsg({ kind: 'err', text: res.error || 'Не удалось подтвердить код' });
+    }
+  };
+
+  const resendPendingCode = async () => {
+    setPendingBusy(true);
+    setPendingMsg(null);
+    const res = isSelf ? await resendProfileCode() : await resendUserEmailCode(user.id);
+    setPendingBusy(false);
+    setPendingMsg(res.success
+      ? { kind: 'ok', text: `Новый код отправлен${pendingEmail ? ` на ${pendingEmail}` : ' на почту'}` }
+      : { kind: 'err', text: res.error || 'Не удалось отправить код повторно' });
+  };
+
+  // --- Включение/отключение двухфакторной аутентификации (только для себя) ---
+  const toggleTwoFactor = async () => {
+    if (!isSelf || twoFaBusy) return;
+    setTwoFaBusy(true);
+    setTwoFaMsg(null);
+    const res = await setTwoFactor(!currentUser?.twoFactorEnabled);
+    setTwoFaBusy(false);
+    if (!res.success) {
+      setTwoFaMsg(res.error || 'Не удалось изменить настройку 2FA');
+    }
   };
 
   const applyCroppedAvatar = (cropped: string) => {
@@ -151,6 +213,50 @@ export function UserProfilePage() {
             )}
           </div>
 
+          {/* Баннер подтверждения смены данных/e-mail: 6-значный код из письма (без ссылок) */}
+          {showPendingBanner && (
+            <div className="mb-4 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-900/20 p-4">
+              <div className="flex items-center gap-2 text-amber-800 dark:text-amber-300 font-medium mb-1">
+                <KeyRound className="w-4 h-4" />
+                Требуется подтверждение
+              </div>
+              <p className="text-sm text-amber-700 dark:text-amber-400 mb-3">
+                {pendingMsg?.kind === 'ok'
+                  ? pendingMsg.text
+                  : `Мы отправили 6-значный код подтверждения${pendingEmail ? ` на адрес ${pendingEmail}` : ' на почту'}. Введите его, чтобы применить изменения.`}
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={6}
+                  value={pendingCode}
+                  onChange={(e) => setPendingCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  placeholder="Код проверки"
+                  className="w-36 px-3 py-2 bg-white dark:bg-gray-700 border border-gray-200 dark:border-gray-600 rounded-lg text-gray-800 dark:text-gray-200 tracking-widest text-center focus:ring-2 focus:ring-amber-500 outline-none"
+                />
+                <button
+                  onClick={applyPendingCode}
+                  disabled={pendingBusy || pendingCode.length !== 6}
+                  className="px-4 py-2 bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white rounded-lg transition-colors"
+                >
+                  Подтвердить
+                </button>
+                <button
+                  onClick={resendPendingCode}
+                  disabled={pendingBusy}
+                  className="flex items-center gap-1.5 px-3 py-2 text-sm text-amber-700 dark:text-amber-400 hover:underline disabled:opacity-50"
+                >
+                  <RefreshCw className="w-4 h-4" />
+                  Отправить код повторно
+                </button>
+              </div>
+              {pendingMsg?.kind === 'err' && (
+                <p className="mt-2 text-sm text-red-600 dark:text-red-400">{pendingMsg.text}</p>
+              )}
+            </div>
+          )}
+
           {isEditing ? (
             <div className="space-y-4">
               <div>
@@ -231,6 +337,38 @@ export function UserProfilePage() {
                   </p>
                 </div>
               </div>
+
+              {/* Двухфакторная аутентификация: включается/отключается только для себя */}
+              {isSelf && (
+                <div className="flex items-center justify-between bg-gray-100 dark:bg-gray-700 rounded-lg p-4">
+                  <div>
+                    <div className="flex items-center gap-2 text-gray-600 dark:text-gray-300 font-medium">
+                      <Smartphone className="w-4 h-4" />
+                      Двухфакторная аутентификация (2FA)
+                    </div>
+                    <p className="text-sm text-gray-500 dark:text-gray-400 mt-1">
+                      При входе после пароля потребуется ввести 6-значный код из письма на вашу почту.
+                    </p>
+                    {twoFaMsg && <p className="text-sm text-red-600 dark:text-red-400 mt-1">{twoFaMsg}</p>}
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={!!currentUser?.twoFactorEnabled}
+                    onClick={toggleTwoFactor}
+                    disabled={twoFaBusy}
+                    className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors disabled:opacity-50 ${
+                      currentUser?.twoFactorEnabled ? 'bg-indigo-600' : 'bg-gray-300 dark:bg-gray-500'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-5 w-5 transform rounded-full bg-white transition-transform ${
+                        currentUser?.twoFactorEnabled ? 'translate-x-6' : 'translate-x-1'
+                      }`}
+                    />
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>

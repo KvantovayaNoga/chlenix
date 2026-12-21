@@ -113,10 +113,10 @@ interface AuthState {
   clearSessionNotice: () => void;
 }
 
-async function call(fn: () => Promise<unknown>): Promise<{ success: boolean; error?: string }> {
+async function call(fn: () => Promise<unknown>): Promise<{ success: boolean; error?: string; data?: any }> {
   try {
-    await fn();
-    return { success: true };
+    const data = await fn();
+    return { success: true, data };
   } catch (e) {
     return { success: false, error: e instanceof ApiError ? e.message : 'Сервер недоступен' };
   }
@@ -384,6 +384,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     async (id: string, data: Partial<User> & { password?: string }) => {
       const result = await call(() => api.put(`/users/${id}`, data));
       if (result.success) {
+        // Смена e-mail подтверждается кодом: бэкенд возвращает emailChangePending.
+        // Синхронизируем currentUser сразу — иначе баннер «Код проверки» в профиле
+        // появится только после перезагрузки страницы.
+        if (result.data && typeof result.data === 'object' && result.data.emailChangePending) {
+          setCurrentUser((prev) => (prev ? { ...prev, ...result.data } : prev));
+        }
         await refreshUsers();
         try {
           const me = await api.get<User>('/auth/me');

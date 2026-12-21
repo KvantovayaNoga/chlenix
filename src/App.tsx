@@ -25,7 +25,6 @@ import { OrganizationPage } from './pages/OrganizationPage';
 import { CreateOrganizationPage } from './pages/CreateOrganizationPage';
 import { SwitchOrganizationPage } from './pages/SwitchOrganizationPage';
 import { AboutPage } from './pages/AboutPage';
-import { VerifyEmailPage } from './pages/VerifyEmailPage';
 
 // После авторизации: если у пользователя нет организации — сначала предлагаем создать.
 // ВАЖНО: редирект выполняется только когда пользователь реально загружен (bootstrap
@@ -81,8 +80,6 @@ function App() {
       <Routes>
         <Route path="/login" element={isAuthenticated ? <DefaultAuthenticatedRedirect /> : <LoginPage />} />
         <Route path="/register" element={isAuthenticated ? <DefaultAuthenticatedRedirect /> : <RegisterPage />} />
-        {/* Подтверждение e-mail по ссылке из письма — доступно без входа */}
-        <Route path="/verify-email" element={<VerifyEmailPage />} />
 
         <Route element={<ProtectedRoute><Layout /></ProtectedRoute>}>
           <Route path="/dashboard" element={<DashboardPage />} />

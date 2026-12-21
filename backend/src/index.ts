@@ -1467,7 +1467,7 @@ app.get('/api/auth/me', authMiddleware, async (c) => {
   const meEmp = await getMyEmployeeInfo(user.id, user.organizationId ?? null);
   const visibleEmployeeIds = meEmp ? await visibleEmployeeIdsFor(meEmp, user.organizationId ?? null) : [];
   return c.json({
-    ...publicUser(user),
+    ...(await withPendingProfile(publicUser(user))),
     accessibleOrganizations,
     employee: meEmp ? { id: meEmp.id, departmentName: meEmp.departmentName, positionName: meEmp.positionName } : null,
     equipmentVisibility: {
@@ -2000,13 +2000,14 @@ app.put('/api/users/:id', authMiddleware, async (c) => {
   let selfEmailChange: string | null = null;
   // Смена чужого e-mail администратором — тоже через код на новый адрес.
   let adminEmailPending: string | null = null;
+  const isSelfEdit = currentUser.userId === id;
   if (typeof body.fullName === 'string' && body.fullName.trim().length >= 2) updateData.fullName = body.fullName.trim();
   if (typeof body.email === 'string' && z.string().email().safeParse(body.email).success) {
     const newEmail = body.email.trim().toLowerCase();
     if (newEmail !== target.email) {
       const clash = await prisma.user.findUnique({ where: { email: newEmail } });
       if (clash) return c.json({ error: 'Email уже занят' }, 400);
-      if (!isAdmin) {
+      if (!isAdmin || isSelfEdit) {
         // Пользователь меняет свой адрес: письмо со ССЫЛКАМИ больше не
         // используется — на новый e-mail уходит 6-значный цифровой код.
         selfEmailChange = newEmail;
