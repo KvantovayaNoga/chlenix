@@ -31,7 +31,10 @@ export function RegisterPage() {
   const [hasOrgs, setHasOrgs] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
-  const { register } = useAuthStore();
+  // Экран «проверьте почту» после успешной регистрации + повторная отправка
+  const [registered, setRegistered] = useState<{ message: string } | null>(null);
+  const [resending, setResending] = useState(false);
+  const { register, isAuthenticated } = useAuthStore();
   // Первый пользователь — тот, после кого в системе ещё нет активного
   // администратора (проверка на бэкенде: userCount === 0).
   const isFirstUser = !hasAdmin;
@@ -112,7 +115,8 @@ export function RegisterPage() {
                 onClick={async () => {
                   setResending(true);
                   try {
-                    await api.post('/auth/resend-verification', { email: formData.email });
+                    // Публичный эндпоинт повторной отправки письма-подтверждения
+                    await api.post('/auth/resend-code', { email: formData.email });
                     setRegistered((r: { message: string } | null) => ({
                       message: `Письмо отправлено повторно на ${formData.email}. Проверьте почту (и папку «Спам»).`,
                     }));
