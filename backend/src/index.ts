@@ -1562,12 +1562,24 @@ app.post('/api/auth/me/resend-verification', authMiddleware, async (c) => {
 
 // ============================================================
 // Подтверждение СМЕНЫ ДАННЫХ профиля — 6-значным кодом на e-mail.
-// Схема: PUT /api/users/:id с изменённым e-mail НЕ применяет изменения, а
-// создаёт «заявку» (pending_profile_change) и отправляет код на НОВЫЙ адрес.
-// Клиент показывает поле «Код проверки»; POST /api/users/me/confirm-profile
-// с этим кодом применяет сохранённые данные.
+// Схема: PUT /api/users/:id с изменённым собственным e-mail НЕ применяет
+// изменения сразу, а создаёт «заявку» (pending_profile) и отправляет код на
+// НОВЫЙ адрес. Клиент показывает поле «Код проверки»;
+// POST /api/users/me/confirm-profile с этим кодом применяет сохранённые данные.
+// Администратор при смене чужого e-mail подтверждает новый адрес кодом на
+// него же (POST /api/users/:id/confirm-email).
 // ============================================================
 const PENDING_PROFILE_TTL_MS = 30 * 60 * 1000; // заявка живёт 30 минут
+
+// Очистка «заявки» пользователя, если админ заблокировал/удалил аккаунт.
+async function discardPendingProfile(userId: string): Promise<void> {
+  try {
+    await prisma.appSetting.deleteMany({ where: { key: `pending_profile:${userId}` } });
+    await prisma.verificationToken.deleteMany({ where: { userId, purpose: 'confirm_email' } });
+  } catch (e) {
+    log.error('Не удалось очистить заявку смены профиля', e);
+  }
+}
 
 async function createPendingProfileChange(userId: string, data: Record<string, any>): Promise<void> {
   await prisma.appSetting.upsert({
@@ -1969,16 +1981,24 @@ app.put('/api/users/:id', authMiddleware, async (c) => {
 
   const updateData: any = {};
   let orgChangedByPatch = false; // перенос между организациями → разлогин всех сессий
+  // Смена собственного e-mail подтверждается 6-значным кодом на НОВЫЙ адрес:
+  // изменения не применяются сразу, а сохраняются в «заявку» (pending_profile).
+  let selfEmailChange: string | null = null;
+  // Смена чужого e-mail администратором — тоже через код на новый адрес.
+  let adminEmailPending: string | null = null;
   if (typeof body.fullName === 'string' && body.fullName.trim().length >= 2) updateData.fullName = body.fullName.trim();
   if (typeof body.email === 'string' && z.string().email().safeParse(body.email).success) {
     const newEmail = body.email.trim().toLowerCase();
     if (newEmail !== target.email) {
       const clash = await prisma.user.findUnique({ where: { email: newEmail } });
       if (clash) return c.json({ error: 'Email уже занят' }, 400);
-      // СМЕНА АДРЕСА E-MAIL требует подтверждения на новый адрес: письмо со
-      // ссылкой уходит сразу, вход разблокируется только после подтверждения.
-      updateData.email = newEmail;
-      updateData.emailVerifiedAt = null;
+      if (!isAdmin) {
+        // Пользователь меняет свой адрес: письмо со ССЫЛКАМИ больше не
+        // используется — на новый e-mail уходит 6-значный цифровой код.
+        selfEmailChange = newEmail;
+      } else {
+        adminEmailPending = newEmail;
+      }
     }
   }
   if (typeof body.avatar === 'string' || body.avatar === null) {
@@ -2031,12 +2051,60 @@ app.put('/api/users/:id', authMiddleware, async (c) => {
     updateData.password = await bcrypt.hash(body.password, 12);
   }
 
-  if (Object.keys(updateData).length === 0) {
+  // --- Смена e-mail самим пользователем: НЕ применяем сразу. Сохраняем все
+  // остальные изменения, а новые данные профиля (включая e-mail) кладём в
+  // «заявку» и отправляем 6-значный код на НОВЫЙ адрес. Подтверждение —
+  // POST /api/users/me/confirm-profile (поле «Код проверки» в профиле).
+  if (selfEmailChange) {
+    const pendingData: Record<string, any> = {};
+    for (const key of ['fullName', 'avatar', 'theme', 'password']) {
+      if (updateData[key] !== undefined) pendingData[key] = updateData[key];
+    }
+    pendingData.email = selfEmailChange;
+    delete updateData.fullName;
+    delete updateData.avatar;
+    delete updateData.theme;
+    delete updateData.password;
+
+    if (Object.keys(updateData).length > 0 || adminEmailPending) {
+      updateData.updatedById = currentUser.userId;
+      const saved = await prisma.user.update({ where: { id }, data: updateData });
+      await applyUpdate({
+        ctx: currentUser,
+        ipAddress: c.req.header('x-forwarded-for'),
+        entityType: 'user',
+        entityId: id,
+        entityName: saved.fullName,
+        oldObj: { ...target, password: undefined },
+        newData: (() => { const s = { ...updateData }; delete s.updatedById; delete s.password; return s; })(),
+        extraChanges: typeof updateData.password === 'string'
+          ? [{ field: 'пароль', oldValue: '—', newValue: 'изменён', summary: 'пароль: изменён (значение не сохраняется)' }]
+          : undefined,
+      });
+    }
+
+    await createPendingProfileChange(id, pendingData);
+    const fresh = await prisma.user.findUnique({ where: { id } });
+    const sentOk = fresh ? await sendEmailCode(fresh, selfEmailChange, 'confirm_email') : false;
+    return c.json({
+      ...publicUser(fresh),
+      emailChangePending: true,
+      pendingEmail: selfEmailChange,
+      message: sentOk
+        ? `Мы отправили 6-значный код подтверждения на ${selfEmailChange}. Введите его в поле «Код проверки».`
+        : 'Не удалось отправить код на новый адрес (проверьте настройки SMTP). Изменения сохранены — попробуйте отправить код повторно.',
+    });
+  }
+
+  if (Object.keys(updateData).length === 0 && !adminEmailPending) {
     return c.json(publicUser(target));
   }
 
   updateData.updatedById = currentUser.userId;
   const user = await prisma.user.update({ where: { id }, data: updateData });
+
+  // Блокировка администратором — аннулируем неподтверждённую заявку смены профиля
+  if (updateData.isActive === false) await discardPendingProfile(id);
 
   // Перенесли в другую организацию — фиксируем членство в новой (мультиорганизационность)
   if (orgChangedByPatch) {
@@ -2078,14 +2146,92 @@ app.put('/api/users/:id', authMiddleware, async (c) => {
     if (linked) await syncEmployeeUserLink(linked.id);
   }
 
-  // Смена адреса e-mail: письмо со ссылкой подтверждения уходит на НОВЫЙ адрес,
-  // вход будет заблокирован (EMAIL_NOT_VERIFIED), пока пользователь не перейдёт
-  // по ссылке. Текущая сессия сохраняется, чтобы не терять несохранённые данные.
-  if (updateData.email) {
-    try { await sendVerifyEmail(user, { get: (n: string) => c.req.header(n) ?? null }); } catch (e) { log.error('Не удалось отправить письмо подтверждения нового e-mail', e); }
+  // Смена адреса e-mail администратором (чужая учётная запись): подтверждение
+  // не ссылкой, а 6-значным кодом на НОВЫЙ адрес — POST /api/users/:id/confirm-email.
+  if (adminEmailPending) {
+    await createPendingProfileChange(id, { email: adminEmailPending });
+    const sentOk = await sendEmailCode(user, adminEmailPending, 'confirm_email');
+    return c.json({
+      ...publicUser(user),
+      emailChangePending: true,
+      pendingEmail: adminEmailPending,
+      message: sentOk
+        ? `Мы отправили 6-значный код подтверждения на ${adminEmailPending}. Введите его в поле «Код проверки».`
+        : 'Не удалось отправить код на новый адрес (проверьте настройки SMTP). Заявка сохранена — попробуйте отправить код повторно.',
+    });
   }
 
   return c.json(publicUser(user));
+});
+
+// POST /api/users/:id/confirm-email — применить смену e-mail по 6-значному
+// коду, отправленному на НОВЫЙ адрес. Доступно самому пользователю или
+// администратору (для редактируемых им аккаунтов).
+app.post('/api/users/:id/confirm-email', authMiddleware, async (c) => {
+  const { id } = c.req.param();
+  const me = c.get('user');
+  if (me.userId !== id && me.role !== 'admin') return c.json({ error: 'Forbidden' }, 403);
+
+  const parsed = z.object({ code: z.string().regex(/^\d{6}$/) }).safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: 'Введите 6-значный цифровой код' }, 400);
+
+  const pending = await getPendingProfileChange(id);
+  if (!pending || typeof pending.data.email !== 'string') {
+    return c.json({ error: 'Нет неподтверждённой смены e-mail' }, 400);
+  }
+  if (Date.now() - new Date(pending.createdAt).getTime() > PENDING_PROFILE_TTL_MS) {
+    await clearPendingProfileChange(id);
+    return c.json({ error: 'Заявка устарела (30 минут). Измените e-mail заново.' }, 410);
+  }
+  const matched = await consumeToken(id, 'confirm_email', parsed.data.code);
+  if (!matched) {
+    return c.json({ error: 'Неверный или просроченный код. Запросите новый.' }, 401);
+  }
+  const target = await prisma.user.findUnique({ where: { id } });
+  if (!target) return c.json({ error: 'Пользователь не найден' }, 404);
+  const newEmail = pending.data.email as string;
+  if (newEmail !== target.email) {
+    const clash = await prisma.user.findUnique({ where: { email: newEmail } });
+    if (clash) {
+      await clearPendingProfileChange(id);
+      return c.json({ error: 'Email уже занят другим пользователем' }, 400);
+    }
+  }
+  const user = await prisma.user.update({
+    where: { id },
+    data: { email: newEmail, emailVerifiedAt: new Date(), updatedById: me.userId },
+  });
+  await clearPendingProfileChange(id);
+  await prisma.verificationToken.deleteMany({ where: { userId: id, purpose: 'confirm_email' } });
+  await applyUpdate({
+    ctx: me,
+    ipAddress: c.req.header('x-forwarded-for'),
+    entityType: 'user',
+    entityId: id,
+    entityName: user.fullName,
+    oldObj: { ...target },
+    newData: { email: newEmail },
+  });
+  const linked = await prisma.employee.findFirst({ where: { OR: [{ userId: id }, { email: newEmail }] } });
+  if (linked) await syncEmployeeUserLink(linked.id);
+  await writeAudit(me, 'update', 'user', id, user.fullName, 'Смена e-mail подтверждена кодом из письма', c.req.header('x-forwarded-for'));
+  return c.json(publicUser(user));
+});
+
+// POST /api/users/:id/resend-email-code — повторно отправить код подтверждения
+// смены e-mail (по активной заявке). Самому пользователю либо администратору.
+app.post('/api/users/:id/resend-email-code', authMiddleware, async (c) => {
+  const { id } = c.req.param();
+  const me = c.get('user');
+  if (me.userId !== id && me.role !== 'admin') return c.json({ error: 'Forbidden' }, 403);
+  const pending = await getPendingProfileChange(id);
+  if (!pending || typeof pending.data.email !== 'string') {
+    return c.json({ error: 'Нет неподтверждённой смены e-mail' }, 400);
+  }
+  const user = await prisma.user.findUnique({ where: { id } });
+  if (!user) return c.json({ error: 'Пользователь не найден' }, 404);
+  const sent = await sendEmailCode(user, pending.data.email, 'confirm_email');
+  return c.json(sent ? { ok: true } : { error: 'Не удалось отправить код на почту' }, sent ? 200 : 502);
 });
 
 app.delete('/api/users/:id', authMiddleware, requireRole(['admin']), async (c) => {
@@ -2098,6 +2244,7 @@ app.delete('/api/users/:id', authMiddleware, requireRole(['admin']), async (c) =
   if (!target) return c.json({ error: 'Not found' }, 404);
 
   await prisma.historyRecord.deleteMany({ where: { entityType: 'user', entityId: id } });
+  await discardPendingProfile(id); // не оставляем «зависших» заявок смены e-mail
   await prisma.user.delete({ where: { id } });
   await writeAudit(currentUser, 'delete', 'user', id, target.fullName, `Удалён пользователь "${target.fullName}"`, c.req.header('x-forwarded-for'));
   return c.json({ success: true });
