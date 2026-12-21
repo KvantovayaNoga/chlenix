@@ -1098,11 +1098,6 @@ async function sendEmailCode(user: any, email: string, purpose: 'email_verify' |
   }
 }
 
-// Подтверждение адреса при регистрации / входе (письмо на текущий e-mail).
-async function sendVerifyEmail(user: any, _reqHeaders?: { get(name: string): string | null }): Promise<boolean> {
-  return sendEmailCode(user, user.email, 'email_verify');
-}
-
 async function sendTwoFactorCode(user: any): Promise<boolean> {
   const code = String(crypto.randomInt(100000, 1000000));
   await prisma.verificationToken.deleteMany({
