@@ -1334,16 +1334,23 @@ app.post('/api/auth/resend-code', async (c) => {
   return c.json({ ok: true });
 });
 
-// POST /api/auth/verify-email — подтверждение по токену из письма.
-// Вызывается со страницы /verify-email (без JWT — ссылка открывается из почты).
-app.post('/api/auth/verify-email', async (c) => {
-  const parsed = z.object({ token: z.string().min(16) }).safeParse(await c.req.json().catch(() => null));
-  if (!parsed.success) return c.json({ error: 'Некорректная ссылка' }, 400);
-  const userId = await consumeToken(null, 'email_verify', parsed.data.token);
+// Подтверждение e-mail по токену из письма. Реализовано ОДНОЙ функцией для
+// POST /api/auth/verify-email (страница SPA) и GET /verify-email (backend):
+// GET-обработчик — страховка на случай, если фронтенд на сервере устарел или
+// ссылка открыта напрямую: бэкенд сам подтвердит адрес и вернёт страницу с
+// автопереходом на вход, вместо «вечного» требования подтвердить почту.
+async function verifyEmailByToken(raw: string): Promise<{ ok: boolean; message: string }> {
+  const userId = await consumeToken(null, 'email_verify', raw);
   if (!userId) {
-    return c.json({ error: 'Ссылка недействительна или просрочена. Запросите новое письмо.' }, 400);
+    return { ok: false, message: 'Ссылка недействительна или уже использована. На странице входа нажмите «Отправить письмо ещё раз».' };
   }
-  await prisma.user.updateMany({ where: { id: userId }, data: { emailVerifiedAt: new Date() } });
+  // Важно: обновляем ТОЛЬКО если адрес ещё не подтверждён — иначе повторный
+  // клик по той же ссылке перезаписывал бы отметку, а гонка двух вкладок
+  // могла оставить пользователя «неподтверждённым».
+  await prisma.user.updateMany({
+    where: { id: userId, emailVerifiedAt: null },
+    data: { emailVerifiedAt: new Date() },
+  });
   await prisma.verificationToken.deleteMany({ where: { userId, purpose: 'email_verify' } });
   const user = await prisma.user.findUnique({ where: { id: userId } });
   if (user) {
@@ -1352,7 +1359,37 @@ app.post('/api/auth/verify-email', async (c) => {
       'update', 'user', user.id, user.fullName, 'Подтверждён адрес электронной почты',
     );
   }
-  return c.json({ ok: true, message: 'Адрес электронной почты подтверждён. Теперь вы можете войти в систему.' });
+  return { ok: true, message: 'Адрес электронной почты подтверждён. Теперь вы можете войти в систему.' };
+}
+
+app.post('/api/auth/verify-email', async (c) => {
+  const parsed = z.object({ token: z.string().min(16) }).safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: 'Некорректная ссылка' }, 400);
+  const res = await verifyEmailByToken(parsed.data.token);
+  if (!res.ok) return c.json({ error: res.message }, 400);
+  return c.json({ ok: true, message: res.message });
+});
+
+// GET /verify-email?token=... — прямое подтверждение по ссылке из письма
+// (без зависимости от JS-бандла фронтенда). Отдаёт простую HTML-страницу,
+// которая через 3 секунды сама переходит на /login.
+app.get('/verify-email', async (c) => {
+  const token = c.req.query('token') || '';
+  const res = token.length >= 16 ? await verifyEmailByToken(token) : { ok: false, message: 'Ссылка не содержит токена.' };
+  const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const html = `<!doctype html><html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Подтверждение e-mail — Chlenix</title>
+${res.ok ? '<meta http-equiv="refresh" content="3;url=/login">' : ''}
+<style>body{font-family:system-ui,sans-serif;background:#f1f5f9;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}
+.card{background:#fff;border-radius:16px;box-shadow:0 10px 30px rgba(2,6,23,.12);padding:40px;max-width:440px;text-align:center}
+h1{font-size:20px;margin:0 0 12px}.ok{color:#059669}.err{color:#dc2626}p{color:#334155;font-size:14px;line-height:1.6}
+a{color:#4f46e5}</style></head><body><div class="card">
+<h1>${res.ok ? '✔ E-mail подтверждён' : '✖ Не удалось подтвердить'}</h1>
+<p class="${res.ok ? 'ok' : 'err'}">${esc(res.message)}</p>
+${res.ok ? '<p>Перенаправляем на страницу входа…</p>' : '<p><a href="/login">Перейти ко входу</a></p>'}
+</div></body></html>`;
+  return c.html(html, res.ok ? 200 : 400);
 });
 
 // Регистрация: учётная запись создаётся сразу АКТИВНОЙ, без заявок и
