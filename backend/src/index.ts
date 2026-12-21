@@ -13,7 +13,7 @@ import { PrismaClient } from '@prisma/client';
 import { SignJWT, jwtVerify } from 'jose';
 import bcrypt from 'bcryptjs';
 import { z } from 'zod';
-import { sendEmail, verifyEmailHtml, twoFactorHtml, isSmtpConfigured, getAppBaseUrl, getMailConfigView, applyRuntimeSettings } from './mailer.js';
+import { sendEmail, codeEmailHtml, twoFactorHtml, isSmtpConfigured, getMailConfigView, applyRuntimeSettings } from './mailer.js';
 
 // ============================================================
 // Типы
@@ -933,7 +933,10 @@ const loginSchema = z.object({
 const TWO_FACTOR_SECRET = new TextEncoder().encode(
   crypto.createHash('sha256').update(`${JWT_SECRET_RAW ?? 'dev_only_secret_do_not_use_in_production'}:2fa`).digest('hex'),
 );
-const VERIFY_NOTICE = 'Подтвердите адрес электронной почты: мы отправили письмо со ссылкой «Подтвердить e-mail» на ваш адрес. После подтверждения вы сможете войти в систему.';
+// Все подтверждения в системе — только 6-значные цифровые коды на e-mail
+// (регистрация, смена данных профиля, вход при включённой 2FA). Ссылки-
+// подтверждения из писем убраны.
+const VERIFY_NOTICE = 'Для входа подтвердите адрес электронной почты: мы отправили 6-значный код на ваш адрес. Введите его в поле «Код проверки».';
 
 const registerSchema = z.object({
   email: z.string().email(),
@@ -1054,54 +1057,51 @@ function publicUser(u: any) {
 }
 
 // ============================================================
-// Подтверждение e-mail и 2FA по почте
+// Подтверждение e-mail и 2FA по почте — только 6-значные цифровые коды
 // ============================================================
-// Токены/коды хранятся только в виде SHA-256 хеша. Для SMTP-режима ссылка
-// подтверждения — длинный случайный токен; код 2FA — 6 цифр (хеш с солью из
-// userId, чтобы перебор кодов по таблице был невозможен).
+// Коды хранятся только в виде SHA-256 хеша (соль — userId + назначение),
+// поэтому утечка таблицы не даёт использовать их, а перебор по хешам невозможен.
 function hashToken(userId: string, purpose: string, raw: string): string {
   return crypto.createHash('sha256').update(`${userId}:${purpose}:${raw}`).digest('hex');
 }
 
-const EMAIL_VERIFY_TTL_MS = 24 * 60 * 60 * 1000;   // ссылка действует сутки
-const TWO_FACTOR_TTL_MS = 10 * 60 * 1000;          // код 2FA — 10 минут
+const CODE_TTL_MS = 10 * 60 * 1000;               // любой код подтверждения — 10 минут
+const TWO_FACTOR_TTL_MS = CODE_TTL_MS;            // совместимость старых ссылок на константу
 
-async function sendVerifyEmail(user: any, reqHeaders?: { get(name: string): string | null }) {
-  const raw = crypto.randomBytes(32).toString('hex');
+// Отправка 6-значного кода подтверждения на адрес `email` (может отличаться от
+// user.email — например, при смене адреса письмо уходит на НОВЫЙ e-mail).
+// purpose: 'email_verify' — подтверждение адреса при регистрации/входе,
+//          'confirm_email' — подтверждение смены данных профиля.
+async function sendEmailCode(user: any, email: string, purpose: 'email_verify' | 'confirm_email'): Promise<boolean> {
+  const code = String(crypto.randomInt(100000, 1000000));
   await prisma.verificationToken.deleteMany({
-    where: { userId: user.id, purpose: 'email_verify', usedAt: null },
+    where: { userId: user.id, purpose, usedAt: null },
   });
   await prisma.verificationToken.create({
     data: {
       userId: user.id,
-      purpose: 'email_verify',
-      tokenHash: hashToken(user.id, 'email_verify', raw),
-      expiresAt: new Date(Date.now() + EMAIL_VERIFY_TTL_MS),
+      purpose,
+      tokenHash: hashToken(user.id, purpose, code),
+      expiresAt: new Date(Date.now() + CODE_TTL_MS),
     },
   });
-  // Базовый URL для ссылки подтверждения. Если в админ-панели/.env он не
-  // задан — берём адрес, с которого пришёл запрос (X-Forwarded-* от nginx),
-  // чтобы письмо было кликабельным сразу после установки, без дополнительной
-  // настройки (иначе ссылка вела на localhost и подтверждение было невозможным).
-  let base = getAppBaseUrl();
-  if (!base) {
-    try {
-      const fwdProto = String(reqHeaders?.get?.('x-forwarded-proto') || '').split(',')[0].trim();
-      const fwdHost = String(reqHeaders?.get?.('x-forwarded-host') || reqHeaders?.get?.('host') || '').split(',')[0].trim();
-      if (fwdHost && !/^(localhost|127\.|0\.0\.0\.0|\[::1\])/i.test(fwdHost)) {
-        base = `${fwdProto || 'http'}://${fwdHost}`.replace(/\/+$/, '');
-      }
-    } catch { /* нет контекста запроса — остаёмся на env */ }
-  }
-  if (!base) base = '';
-  const link = `${base}/verify-email?token=${encodeURIComponent(raw)}`;
-  const mail = verifyEmailHtml(user.fullName, link);
+  const title = purpose === 'confirm_email' ? 'Код подтверждения изменения данных' : 'Подтверждение адреса электронной почты';
+  const why = purpose === 'confirm_email'
+    ? 'Для сохранения изменённых данных профиля введите этот код в поле «Код проверки».'
+    : 'Введите этот код в поле «Код проверки», чтобы подтвердить адрес электронной почты и войти в систему.';
+  const mail = codeEmailHtml(user.fullName, code, title, why);
   try {
-    await sendEmail(user.email, mail.subject, mail.html, mail.text);
+    await sendEmail(email, mail.subject, mail.html, mail.text);
+    return true;
   } catch (e) {
-    log.error('Не удалось отправить письмо подтверждения e-mail', e);
+    log.error(`Не удалось отправить код подтверждения (${purpose})`, e);
+    return false;
   }
-  return link;
+}
+
+// Подтверждение адреса при регистрации / входе (письмо на текущий e-mail).
+async function sendVerifyEmail(user: any, _reqHeaders?: { get(name: string): string | null }): Promise<boolean> {
+  return sendEmailCode(user, user.email, 'email_verify');
 }
 
 async function sendTwoFactorCode(user: any): Promise<boolean> {
@@ -1129,7 +1129,7 @@ async function sendTwoFactorCode(user: any): Promise<boolean> {
 
 // Проверка одноразового токена: находит незакрытую запись по хешу, сверяет
 // срок, помечает использованной. Возвращает userId либо null.
-async function consumeToken(userIdHint: string | null, purpose: 'email_verify' | 'two_factor', raw: string): Promise<string | null> {
+async function consumeToken(userIdHint: string | null, purpose: 'email_verify' | 'two_factor' | 'confirm_email', raw: string): Promise<string | null> {
   const tokenHash = hashToken(userIdHint ?? '', purpose, raw);
   const row = await prisma.verificationToken.findFirst({
     where: { purpose, tokenHash, usedAt: null, expiresAt: { gt: new Date() }, ...(userIdHint ? { userId: userIdHint } : {}) },
@@ -1154,6 +1154,21 @@ async function issueToken(user: any) {
     .setIssuedAt()
     .setExpirationTime(JWT_EXPIRES_IN)
     .sign(JWT_SECRET);
+}
+
+// Вход. Возможные исходы:
+// 1) e-mail не подтверждён -> 403 { code: 'EMAIL_NOT_VERIFIED', challenge }:
+//    на странице входа появляется поле «Код проверки» (6 цифр из письма);
+// 2) включена 2FA по e-mail -> 200 { requires2fa: true, challenge }: второй
+//    шаг входа с кодом из письма;
+// 3) успех -> { token, user }.
+// Challenge — короткоживущий JWT (15 минут), подписанный TWO_FACTOR_SECRET.
+async function makeAuthChallenge(userId: string): Promise<string> {
+  return new SignJWT({ userId, kind: '2fa' })
+    .setProtectedHeader({ alg: 'HS256' })
+    .setIssuedAt()
+    .setExpirationTime('15m')
+    .sign(TWO_FACTOR_SECRET);
 }
 
 app.post('/api/auth/login', async (c) => {
@@ -1187,23 +1202,22 @@ app.post('/api/auth/login', async (c) => {
     return c.json({ error: 'Неверный email или пароль' }, 401);
   }
 
-  // Подтверждение e-mail обязательно для ВСЕХ пользователей (включая первого
-  // администратора): без него вход не выпускается, письмо отправляется
-  // повторно (не чаще, чем указано в ответе).
+  // Подтверждение e-mail обязательно для ВСЕХ пользователей: вместо ссылки из
+  // письма — 6-значный цифровой код. Возвращаем challenge + поле «Код проверки»
+  // на странице входа; код подтверждается тем же шагом, что и 2FA (verify-code).
   if (!user.emailVerifiedAt) {
     const recent = await prisma.verificationToken.findFirst({
       where: { userId: user.id, purpose: 'email_verify', usedAt: null },
       orderBy: { createdAt: 'desc' },
       select: { createdAt: true },
     });
-    // Если свежее письмо ещё живо — не спамим повторной отправкой
+    // Если свежий код ещё жив — не спамим повторной отправкой
     let sentOk = false;
     if (!recent || Date.now() - recent.createdAt.getTime() > 60_000) {
       try {
-        await sendVerifyEmail(user, { get: (n: string) => c.req.header(n) ?? null });
-        sentOk = isSmtpConfigured();
+        sentOk = await sendVerifyEmail(user);
       } catch (e) {
-        log.error('Вход: не удалось отправить письмо подтверждения', e);
+        log.error('Вход: не удалось отправить код подтверждения', e);
       }
     } else {
       sentOk = isSmtpConfigured();
@@ -1225,19 +1239,16 @@ app.post('/api/auth/login', async (c) => {
     }
     const hint = sentOk
       ? VERIFY_NOTICE
-      : 'Подтвердите адрес электронной почты. Письмо не удалось отправить (проверьте настройки SMTP в админ-панели); ссылка также записана в лог сервера.';
-    return c.json({ error: hint, code: 'EMAIL_NOT_VERIFIED' }, 403);
+      : 'Не удалось отправить код на почту (проверьте настройки SMTP в админ-панели). Код также записан в лог сервера.';
+    const challenge = await makeAuthChallenge(user.id);
+    return c.json({ error: hint, code: 'EMAIL_NOT_VERIFIED', challenge, requiresCode: true }, 403);
   }
 
   // Опциональная двухфакторная аутентификация по e-mail: вместо токена
   // возвращаем challenge, клиент запросит код (POST /auth/verify-2fa).
   if (user.twoFactorEnabled) {
     const sent = await sendTwoFactorCode(user);
-    const challenge = await new SignJWT({ userId: user.id, kind: '2fa' })
-      .setProtectedHeader({ alg: 'HS256' })
-      .setIssuedAt()
-      .setExpirationTime('5m')
-      .sign(TWO_FACTOR_SECRET);
+    const challenge = await makeAuthChallenge(user.id);
     return c.json({
       requires2fa: true,
       challenge,
@@ -1281,8 +1292,53 @@ app.post('/api/auth/verify-2fa', async (c) => {
   }
 
   const user = await prisma.user.findUnique({ where: { id: userId } });
-  if (!user || !user.isActive || !user.twoFactorEnabled) {
-    return c.json({ error: 'Пользователь не найден или 2FA отключена' }, 401);
+  if (!user || !user.isActive) {
+    return c.json({ error: 'Пользователь не найден или заблокирован' }, 401);
+  }
+  // Два сценария с одним challenge:
+  // 1) e-mail ещё не подтверждён (поле «Код проверки» на странице входа после
+  //    регистрации / первой смены адреса) — код purpose=email_verify; успех
+  //    одновременно подтверждает адрес и выпускает в систему;
+  // 2) включённая 2FA — одноразовый код purpose=two_factor при каждом входе.
+  if (!user.emailVerifiedAt) {
+    const matched = await consumeToken(userId, 'email_verify', parsed.data.code);
+    if (!matched) {
+      return c.json({ error: 'Неверный или просроченный код. Запросите новый.' }, 401);
+    }
+    await prisma.user.updateMany({
+      where: { id: userId, emailVerifiedAt: null },
+      data: { emailVerifiedAt: new Date() },
+    });
+    await writeAudit(
+      { userId: user.id, fullName: user.fullName },
+      'update', 'user', user.id, user.fullName, 'Подтверждён адрес электронной почты (код из письма)',
+    );
+    // Если вместе с тем включена 2FA — сразу отправляем код второго шага
+    if (user.twoFactorEnabled) {
+      const sent = await sendTwoFactorCode(user);
+      const challenge = await makeAuthChallenge(user.id);
+      return c.json({
+        requires2fa: true,
+        challenge,
+        smtpConfigured: isSmtpConfigured(),
+        error: sent
+          ? `E-mail подтверждён. Мы отправили шестизначный код входа на ${user.email}.`
+          : 'E-mail подтверждён, но не удалось отправить код 2FA. Повторите попытку позже.',
+      }, sent ? 200 : 502);
+    }
+    const fresh = await prisma.user.findUnique({ where: { id: userId } });
+    const token = await issueToken(fresh!);
+    await writeAudit(
+      { userId: fresh!.id, fullName: fresh!.fullName },
+      'login', 'user', fresh!.id, fresh!.fullName,
+      'Вход в систему (подтверждён e-mail кодом из письма)',
+      c.req.header('x-forwarded-for') || c.req.header('x-real-ip'),
+    );
+    return c.json({ token, user: await withUserOrgs(fresh) });
+  }
+
+  if (!user.twoFactorEnabled) {
+    return c.json({ error: 'Двухфакторная аутентификация отключена — войдите по логину и паролю' }, 401);
   }
   const matched = await consumeToken(userId, 'two_factor', parsed.data.code);
   if (!matched) {
@@ -1302,8 +1358,9 @@ app.post('/api/auth/verify-2fa', async (c) => {
   return c.json({ token, user: await withUserOrgs(user) });
 });
 
-// POST /api/auth/resend-code — повторно отправить письмо подтверждения
-// (по email) либо код 2FA (нужен свежий challenge из шага входа).
+// POST /api/auth/resend-code — повторно отправить код подтверждения:
+// - { challenge } — код второго шага входа (2FA либо подтверждение e-mail);
+// - { email }     — код подтверждения адреса для ещё не подтверждённых аккаунтов.
 app.post('/api/auth/resend-code', async (c) => {
   const body = await c.req.json().catch(() => null);
   const parsed = z.object({ email: z.string().email().optional(), challenge: z.string().optional() }).safeParse(body);
@@ -1319,8 +1376,14 @@ app.post('/api/auth/resend-code', async (c) => {
       return c.json({ error: 'Сеанс входа истёк. Начните вход заново.' }, 401);
     }
     const user = await prisma.user.findUnique({ where: { id: userId } });
-    if (!user || !user.twoFactorEnabled) return c.json({ error: 'Пользователь не найден' }, 404);
-    const sent = await sendTwoFactorCode(user);
+    if (!user || !user.isActive) return c.json({ error: 'Пользователь не найден' }, 404);
+    // Порядок повтора тот же, что и при входе: сначала подтверждение адреса,
+    // затем (если 2FA включена) — код входа.
+    const sent = !user.emailVerifiedAt
+      ? await sendVerifyEmail(user)
+      : user.twoFactorEnabled
+        ? await sendTwoFactorCode(user)
+        : false;
     return c.json(sent ? { ok: true } : { error: 'Не удалось отправить код' }, sent ? 200 : 502);
   }
 
@@ -1329,73 +1392,17 @@ app.post('/api/auth/resend-code', async (c) => {
   const user = await prisma.user.findUnique({ where: { email } });
   // Не раскрываем существование аккаунта; для уже подтверждённых — тихий ok
   if (user && user.isActive && !user.emailVerifiedAt) {
-    await sendVerifyEmail(user, { get: (n: string) => c.req.header(n) ?? null });
+    await sendVerifyEmail(user);
   }
   return c.json({ ok: true });
 });
 
-// Подтверждение e-mail по токену из письма. Реализовано ОДНОЙ функцией для
-// POST /api/auth/verify-email (страница SPA) и GET /verify-email (backend):
-// GET-обработчик — страховка на случай, если фронтенд на сервере устарел или
-// ссылка открыта напрямую: бэкенд сам подтвердит адрес и вернёт страницу с
-// автопереходом на вход, вместо «вечного» требования подтвердить почту.
-async function verifyEmailByToken(raw: string): Promise<{ ok: boolean; message: string }> {
-  const userId = await consumeToken(null, 'email_verify', raw);
-  if (!userId) {
-    return { ok: false, message: 'Ссылка недействительна или уже использована. На странице входа нажмите «Отправить письмо ещё раз».' };
-  }
-  // Важно: обновляем ТОЛЬКО если адрес ещё не подтверждён — иначе повторный
-  // клик по той же ссылке перезаписывал бы отметку, а гонка двух вкладок
-  // могла оставить пользователя «неподтверждённым».
-  await prisma.user.updateMany({
-    where: { id: userId, emailVerifiedAt: null },
-    data: { emailVerifiedAt: new Date() },
-  });
-  await prisma.verificationToken.deleteMany({ where: { userId, purpose: 'email_verify' } });
-  const user = await prisma.user.findUnique({ where: { id: userId } });
-  if (user) {
-    await writeAudit(
-      { userId: user.id, fullName: user.fullName },
-      'update', 'user', user.id, user.fullName, 'Подтверждён адрес электронной почты',
-    );
-  }
-  return { ok: true, message: 'Адрес электронной почты подтверждён. Теперь вы можете войти в систему.' };
-}
-
-app.post('/api/auth/verify-email', async (c) => {
-  const parsed = z.object({ token: z.string().min(16) }).safeParse(await c.req.json().catch(() => null));
-  if (!parsed.success) return c.json({ error: 'Некорректная ссылка' }, 400);
-  const res = await verifyEmailByToken(parsed.data.token);
-  if (!res.ok) return c.json({ error: res.message }, 400);
-  return c.json({ ok: true, message: res.message });
-});
-
-// GET /verify-email?token=... — прямое подтверждение по ссылке из письма
-// (без зависимости от JS-бандла фронтенда). Отдаёт простую HTML-страницу,
-// которая через 3 секунды сама переходит на /login.
-app.get('/verify-email', async (c) => {
-  const token = c.req.query('token') || '';
-  const res = token.length >= 16 ? await verifyEmailByToken(token) : { ok: false, message: 'Ссылка не содержит токена.' };
-  const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  const html = `<!doctype html><html lang="ru"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Подтверждение e-mail — Chlenix</title>
-${res.ok ? '<meta http-equiv="refresh" content="3;url=/login">' : ''}
-<style>body{font-family:system-ui,sans-serif;background:#f1f5f9;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}
-.card{background:#fff;border-radius:16px;box-shadow:0 10px 30px rgba(2,6,23,.12);padding:40px;max-width:440px;text-align:center}
-h1{font-size:20px;margin:0 0 12px}.ok{color:#059669}.err{color:#dc2626}p{color:#334155;font-size:14px;line-height:1.6}
-a{color:#4f46e5}</style></head><body><div class="card">
-<h1>${res.ok ? '✔ E-mail подтверждён' : '✖ Не удалось подтвердить'}</h1>
-<p class="${res.ok ? 'ok' : 'err'}">${esc(res.message)}</p>
-${res.ok ? '<p>Перенаправляем на страницу входа…</p>' : '<p><a href="/login">Перейти ко входу</a></p>'}
-</div></body></html>`;
-  return c.html(html, res.ok ? 200 : 400);
-});
-
-// Регистрация: учётная запись создаётся сразу АКТИВНОЙ, без заявок и
-// подтверждений администратором. Первый пользователь — администратор системы,
-// остальные — «Пользователь» (viewer) БЕЗ организации. Организацию такой
-// пользователь выбирает сам после входа: раздел «Организация» → заявка на
+// Регистрация: учётная запись создаётся сразу АКТИВНОЙ и СРАЗУ ПОДТВЕРЖДЁННОЙ —
+// никаких ссылок из писем и ожидания подтверждения. Пользователь может войти в
+// систему немедленно. Все последующие подтверждения (смена e-mail и т.п.) —
+// только 6-значные цифровые коды на почту. Первый пользователь — администратор
+// системы, остальные — «Пользователь» (viewer) БЕЗ организации. Организацию
+// такой пользователь выбирает сам после входа: раздел «Организация» → заявка на
 // вступление (POST /api/join-requests), которую одобряет администратор или
 // специалист по кадрам.
 app.post('/api/auth/register', async (c) => {
@@ -1418,23 +1425,16 @@ app.post('/api/auth/register', async (c) => {
   const passwordHash = await bcrypt.hash(password, 12);
 
   const user = await prisma.user.create({
-    data: { email, password: passwordHash, fullName, role, isActive: true },
+    data: {
+      email,
+      password: passwordHash,
+      fullName,
+      role,
+      isActive: true,
+      // Подтверждение по ссылке убрано: адрес считается валидным сразу
+      emailVerifiedAt: new Date(),
+    },
   });
-
-  // Подтверждение e-mail обязательно для всех, включая первого администратора:
-  // письмо со ссылкой уходит сразу после регистрации; вход до подтверждения
-  // блокируется на /auth/login.
-  // Если SMTP не настроен или отправка упала — регистрация НЕ должна
-  // запирать систему: письмо будет отправлено повторно при первом входе,
-  // а ссылка/код доступны в логах сервера (log_skip). Возвращаем токен
-  // сессии, чтобы пользователь мог попасть в админ-панель и настроить почту.
-  let mailSent = false;
-  try {
-    await sendVerifyEmail(user, { get: (n: string) => c.req.header(n) ?? null });
-    mailSent = isSmtpConfigured();
-  } catch (e) {
-    log.error('Регистрация: письмо подтверждения не отправлено', e);
-  }
 
   await createHistoryEntry('user', user.id, fullName);
   await writeAudit(
@@ -1446,19 +1446,12 @@ app.post('/api/auth/register', async (c) => {
     'Зарегистрирован новый пользователь',
   );
 
-  if (!mailSent) {
-    const token = await issueToken(user);
-    return c.json({
-      token,
-      user: await withUserOrgs(user),
-      needsVerification: true,
-      message: `Аккаунт создан. Письмо подтверждения на ${email} отправить не удалось (SMTP не настроен или недоступно соединение с почтовым сервером): ссылка также записана в лог сервера, а повторное письмо уйдёт при следующем входе. Вы вошли без подтверждения — настройте SMTP в разделе «Администрирование», пока это возможно.`,
-    });
-  }
-
+  // Вход сразу: токен выдаётся в том же ответе
+  const token = await issueToken(user);
   return c.json({
-    needsVerification: true,
-    message: `Мы отправили письмо со ссылкой подтверждения на ${email}. Подтвердите адрес, чтобы войти в систему.`,
+    token,
+    user: await withUserOrgs(user),
+    message: `Аккаунт создан — вы вошли в систему.`,
   });
 });
 
@@ -1557,14 +1550,155 @@ app.patch('/api/auth/me/2fa', authMiddleware, async (c) => {
   return c.json({ ok: true, twoFactorEnabled: parsed.data.enabled });
 });
 
-// Повторная отправка письма подтверждения для себя (например, ссылка устарела).
+// Повторная отправка кода подтверждения адреса для себя (например, код истёк).
 app.post('/api/auth/me/resend-verification', authMiddleware, async (c) => {
   const me = c.get('user');
   const user = await prisma.user.findUnique({ where: { id: me.userId } });
   if (!user) return c.json({ error: 'Пользователь не найден' }, 404);
   if (user.emailVerifiedAt) return c.json({ ok: true, alreadyVerified: true });
-  await sendVerifyEmail(user, { get: (n: string) => c.req.header(n) ?? null });
-  return c.json({ ok: true });
+  const sent = await sendVerifyEmail(user);
+  return c.json(sent ? { ok: true } : { error: 'Не удалось отправить код на почту' }, sent ? 200 : 502);
+});
+
+// ============================================================
+// Подтверждение СМЕНЫ ДАННЫХ профиля — 6-значным кодом на e-mail.
+// Схема: PUT /api/users/:id с изменённым e-mail НЕ применяет изменения, а
+// создаёт «заявку» (pending_profile_change) и отправляет код на НОВЫЙ адрес.
+// Клиент показывает поле «Код проверки»; POST /api/users/me/confirm-profile
+// с этим кодом применяет сохранённые данные.
+// ============================================================
+const PENDING_PROFILE_TTL_MS = 30 * 60 * 1000; // заявка живёт 30 минут
+
+async function createPendingProfileChange(userId: string, data: Record<string, any>): Promise<void> {
+  await prisma.appSetting.upsert({
+    where: { key: `pending_profile:${userId}` },
+    update: { value: JSON.stringify({ data, createdAt: new Date().toISOString() }) },
+    create: { key: `pending_profile:${userId}`, value: JSON.stringify({ data, createdAt: new Date().toISOString() }) },
+  });
+}
+
+async function getPendingProfileChange(userId: string): Promise<{ data: Record<string, any>; createdAt: string } | null> {
+  const row = await prisma.appSetting.findUnique({ where: { key: `pending_profile:${userId}` } });
+  if (!row?.value) return null;
+  try {
+    const parsed = JSON.parse(row.value);
+    if (!parsed || typeof parsed !== 'object' || !parsed.data) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+async function clearPendingProfileChange(userId: string): Promise<void> {
+  await prisma.appSetting.deleteMany({ where: { key: `pending_profile:${userId}` } });
+}
+
+// POST /api/users/me/confirm-profile — применить смену данных по коду из письма.
+// Тело: { code: '123456' }. Код выдаётся purpose='confirm_email' и привязан к
+// пользователю, поэтому чужой код не примется.
+app.post('/api/users/me/confirm-profile', authMiddleware, async (c) => {
+  const me = c.get('user');
+  const parsed = z.object({ code: z.string().regex(/^\d{6}$/) }).safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: 'Введите 6-значный цифровой код' }, 400);
+
+  const pending = await getPendingProfileChange(me.userId);
+  if (!pending) {
+    return c.json({ error: 'Нет неподтверждённых изменений профиля. Измените данные и введите присланный код.' }, 400);
+  }
+  if (Date.now() - new Date(pending.createdAt).getTime() > PENDING_PROFILE_TTL_MS) {
+    await clearPendingProfileChange(me.userId);
+    return c.json({ error: 'Заявка устарела (30 минут). Измените данные заново.' }, 410);
+  }
+
+  const matched = await consumeToken(me.userId, 'confirm_email', parsed.data.code);
+  if (!matched) {
+    return c.json({ error: 'Неверный или просроченный код. Запросите новый.' }, 401);
+  }
+
+  const target = await prisma.user.findUnique({ where: { id: me.userId } });
+  if (!target) return c.json({ error: 'Пользователь не найден' }, 404);
+
+  const data = pending.data;
+  const updateData: Record<string, any> = {};
+  for (const key of ['fullName', 'avatar', 'theme']) {
+    if (typeof data[key] === 'string') updateData[key] = data[key];
+  }
+  if (typeof data.email === 'string' && data.email !== target.email) {
+    const clash = await prisma.user.findUnique({ where: { email: data.email } });
+    if (clash) {
+      await clearPendingProfileChange(me.userId);
+      return c.json({ error: 'Email уже занят другим пользователем' }, 400);
+    }
+    updateData.email = data.email;
+    // Новый адрес подтверждён кодом из письма на него же
+    updateData.emailVerifiedAt = new Date();
+  }
+  if (typeof data.password === 'string' && data.password.length >= 6) {
+    updateData.password = await bcrypt.hash(data.password, 12);
+  }
+  if (Object.keys(updateData).length === 0) {
+    await clearPendingProfileChange(me.userId);
+    return c.json(publicUser(target));
+  }
+
+  updateData.updatedById = me.userId;
+  const user = await prisma.user.update({ where: { id: me.userId }, data: updateData });
+
+  await clearPendingProfileChange(me.userId);
+  await prisma.verificationToken.deleteMany({ where: { userId: me.userId, purpose: 'confirm_email' } });
+
+  // История изменений (без значения пароля), как в обычном PUT /users/:id
+  const safeOld: Record<string, any> = { ...target };
+  delete safeOld.password;
+  const safeNew: Record<string, any> = { ...updateData };
+  delete safeNew.updatedById;
+  let passwordChanged = false;
+  if ('password' in safeNew) {
+    delete safeNew.password;
+    passwordChanged = true;
+  }
+  await applyUpdate({
+    ctx: me,
+    ipAddress: c.req.header('x-forwarded-for'),
+    entityType: 'user',
+    entityId: user.id,
+    entityName: user.fullName,
+    oldObj: safeOld,
+    newData: safeNew,
+    extraChanges: passwordChanged
+      ? [{ field: 'пароль', oldValue: '—', newValue: 'изменён', summary: 'пароль: изменён (значение не сохраняется)' }]
+      : undefined,
+  });
+
+  // Смена e-mail: пересинхронизация привязки к карточке сотрудника
+  if ('email' in updateData || 'avatar' in updateData) {
+    const linked = await prisma.employee.findFirst({
+      where: { OR: [{ userId: user.id }, (updateData.email ? { email: updateData.email as string } : { id: '__none__' })] },
+    });
+    if (linked) await syncEmployeeUserLink(linked.id);
+  }
+
+  await writeAudit(
+    me, 'update', 'user', user.id, user.fullName,
+    'Изменения профиля подтверждены кодом из письма',
+    c.req.header('x-forwarded-for'),
+  );
+
+  return c.json(publicUser(user));
+});
+
+// POST /api/users/me/resend-profile-code — повторно отправить код подтверждения
+// смены данных профиля (по активной заявке).
+app.post('/api/users/me/resend-profile-code', authMiddleware, async (c) => {
+  const me = c.get('user');
+  const pending = await getPendingProfileChange(me.userId);
+  if (!pending || typeof pending.data.email !== 'string') {
+    return c.json({ error: 'Нет неподтверждённых изменений профиля' }, 400);
+  }
+  const user = await prisma.user.findUnique({ where: { id: me.userId } });
+  if (!user) return c.json({ error: 'Пользователь не найден' }, 404);
+  const sent = await sendEmailCode(user, pending.data.email, 'confirm_email');
+  return c.json(sent ? { ok: true } : { error: 'Не удалось отправить код на почту' }, sent ? 200 : 502);
 });
 
 // Сохранение выбора темы оформления в БД (light | dark | system)

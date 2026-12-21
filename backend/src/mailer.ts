@@ -317,21 +317,26 @@ export async function sendEmail(to: string, subject: string, html: string, text?
   await run();
 }
 
-// Письмо-шаблон с кнопкой подтверждения
-export function verifyEmailHtml(fullName: string, link: string): { subject: string; html: string; text: string } {
-  const subject = 'Подтвердите адрес электронной почты — Chlenix';
+// Письмо с 6-значным кодом подтверждения (регистрация / смена данных профиля).
+// Ссылки в письмах больше нет — только цифровой код, который пользователь
+// вводит в поле «Код проверки».
+export function codeEmailHtml(
+  fullName: string,
+  code: string,
+  title: string,
+  purposeText: string,
+): { subject: string; html: string; text: string } {
+  const subject = `${title} — ${code}`;
   const safeName = escapeHtml(fullName);
-  const safeLink = escapeHtml(link);
   const html = `<!doctype html><html><body style="font-family:Arial,Helvetica,sans-serif;background:#f1f5f9;padding:24px">
 <div style="max-width:520px;margin:0 auto;background:#fff;border-radius:12px;padding:32px;border:1px solid #e2e8f0">
-<h2 style="margin:0 0 16px;color:#0f172a">Chlenix — подтверждение e-mail</h2>
+<h2 style="margin:0 0 16px;color:#0f172a">Chlenix — ${escapeHtml(title)}</h2>
 <p style="color:#334155">Здравствуйте, ${safeName}!</p>
-<p style="color:#334155">Чтобы активировать возможность входа в систему, подтвердите адрес электронной почты. Ссылка действует 24 часа.</p>
-<p style="margin:28px 0"><a href="${safeLink}" style="background:#4f46e5;color:#fff;text-decoration:none;padding:12px 28px;border-radius:8px;font-weight:bold;display:inline-block">Подтвердить e-mail</a></p>
-<p style="color:#64748b;font-size:12px">Если вы не регистрировались в Chlenix — просто проигнорируйте это письмо.</p>
-<p style="color:#94a3b8;font-size:11px;word-break:break-all">Ссылка: ${safeLink}</p>
+<p style="color:#334155">${escapeHtml(purposeText)}</p>
+<p style="font-size:32px;letter-spacing:8px;font-weight:bold;color:#4f46e5;text-align:center;margin:24px 0">${escapeHtml(code)}</p>
+<p style="color:#64748b;font-size:13px">Код действует 10 минут. Введите его в поле «Код проверки». Никому его не сообщайте. Если действие выполняли не вы — немедленно смените пароль.</p>
 </div></body></html>`;
-  const text = `Здравствуйте, ${fullName}!\n\nПодтвердите адрес электронной почты для входа в Chlenix. Ссылка действует 24 часа:\n\n${link}\n\nЕсли вы не регистрировались — проигнорируйте это письмо.`;
+  const text = `Здравствуйте, ${fullName}!\n\n${purposeText}\n\nВаш код подтверждения: ${code}\nКод действует 10 минут. Никому его не сообщайте.`;
   return { subject, html, text };
 }
 
