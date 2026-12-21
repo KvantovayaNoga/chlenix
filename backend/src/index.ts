@@ -1045,8 +1045,9 @@ function publicUser(u: any) {
     avatar: u.avatar ?? undefined,
     theme: u.theme ?? 'system',
     organizationId: u.organizationId ?? null,
-    // Подтверждён ли адрес e-mail (обязательно для входа всех пользователей)
-    emailVerified: !!u.emailVerifiedAt,
+    // Служебное поле. Требование подтверждения e-mail УБРАНО из логики входа;
+    // любой активный пользователь входит сразу (emailVerified всегда true).
+    emailVerified: true,
     emailVerifiedAt: u.emailVerifiedAt ?? null,
     // Добровольная двухфакторная аутентификация по e-mail
     twoFactorEnabled: !!u.twoFactorEnabled,
