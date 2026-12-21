@@ -188,7 +188,7 @@ function MailSettingsSection() {
               <input className={inputCls} value={form.mailFrom} onChange={(e) => set('mailFrom', e.target.value)} placeholder="noreply@example.com" />
             ))}
             <div className="md:col-span-2">
-              {field('Базовый URL системы', 'Абсолютный адрес фронтенда для кнопки «Подтвердить e-mail» в письмах (например https://cmdb.example.ru). Пусто — ссылка берётся из запроса/настроек окружения', (
+              {field('Базовый URL системы', 'Абсолютный адрес фронтенда для писем системы (например https://cmdb.example.ru)', (
                 <input className={inputCls} value={form.appBaseUrl} onChange={(e) => set('appBaseUrl', e.target.value)} placeholder="https://cmdb.example.ru" />
               ))}
             </div>

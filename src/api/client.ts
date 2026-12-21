@@ -19,10 +19,10 @@ export function setToken(token: string | null) {
 
 export class ApiError extends Error {
   status: number;
-  /** Машина-читаемый код ошибки из тела ответа (например EMAIL_NOT_VERIFIED) */
+  /** Машина-читаемый код ошибки из тела ответа */
   code?: string;
   /**
-   * Полный объект ошибки/ответа из тела (для 403 EMAIL_NOT_VERIFIED несёт
+   * Полный объект ошибки/ответа из тела (например несёт
    * challenge — одноразовый сеанс ввода 6-значного кода на странице входа).
    */
   data?: any;

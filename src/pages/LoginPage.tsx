@@ -9,9 +9,8 @@ export function LoginPage() {
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
-  // Второй шаг входа: требуется 6-значный цифровой код из письма —
-  // либо подтверждение e-mail (EMAIL_NOT_VERIFIED), либо код 2FA.
-  // Никаких ссылок в письмах: только код в поле «Код проверки».
+  // Второй шаг входа нужен ТОЛЬКО при включённой 2FA: 6-значный код из
+  // письма в поле «Код проверки». Подтверждение e-mail при входе убрано.
   const [challenge, setChallenge] = useState<string | null>(null);
   const [codeNotice, setCodeNotice] = useState('');
   const [code, setCode] = useState('');

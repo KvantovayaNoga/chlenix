@@ -24,11 +24,11 @@ interface AuthState {
   bootstrapping: boolean;
 
   bootstrap: () => Promise<void>;
-  login: (email: string, password: string) => Promise<{ success: boolean; error?: string; needsVerification?: boolean; requires2fa?: boolean; challenge?: string }>;
+  login: (email: string, password: string) => Promise<{ success: boolean; error?: string; requires2fa?: boolean; challenge?: string }>;
   verifyTwoFactor: (challenge: string, code: string) => Promise<{ success: boolean; error?: string; requires2fa?: boolean; challenge?: string }>;
   /** Повторная отправка кода второго шага входа (2FA / подтверждение e-mail) */
   resendLoginCode: (challenge?: string, email?: string) => Promise<{ success: boolean; error?: string }>;
-  register: (email: string, password: string, fullName: string) => Promise<{ success: boolean; error?: string; needsVerification?: boolean; message?: string }>;
+  register: (email: string, password: string, fullName: string) => Promise<{ success: boolean; error?: string; message?: string }>;
   /** Применить смену данных профиля по 6-значному коду из письма */
   confirmProfile: (code: string) => Promise<{ success: boolean; error?: string }>;
   /** Повторно отправить код подтверждения смены профиля */
@@ -212,12 +212,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => window.removeEventListener('chlenix:unauthorized', onUnauthorized);
   }, []);
 
-  // Вход. Возможные исходы бэкенда (подтверждения — ТОЛЬКО 6-значными
-  // цифровыми кодами на e-mail, никаких ссылок из писем):
+  // Вход. Подтверждение e-mail при входе НЕ требуется (убрано полностью):
   // - успех: { token, user } — сразу выпускаем сессию;
-  // - включена 2FA (или e-mail ещё не подтверждён): 200 { requires2fa, challenge }
-  //   либо 403 { code: 'EMAIL_NOT_VERIFIED', challenge } — возвращаем challenge,
-  //   страница логина покажет поле «Код проверки» (verifyTwoFactor).
+  // - включённая пользователем 2FA: 200 { requires2fa, challenge } — страница
+  //   логина покажет поле «Код проверки» (verifyTwoFactor).
   const login = useCallback(async (email: string, password: string) => {
     try {
       const res = await api.post<{ token?: string; user?: User; requires2fa?: boolean; challenge?: string; error?: string; code?: string }>(
@@ -236,18 +234,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setInitialized(true);
       return { success: true };
     } catch (e) {
-      if (e instanceof ApiError && ((e as any).code === 'EMAIL_NOT_VERIFIED' || /подтверд/i.test(e.message))) {
-        // challenge из тела 403 — сеанс ввода кода подтверждения адреса
-        return { success: false, needsVerification: true, requires2fa: true, challenge: e.data?.challenge, error: e.message };
-      }
       return { success: false, error: e instanceof ApiError ? e.message : 'Сервер недоступен' };
     }
   }, []);
 
-  // Второй шаг входа: challenge из ответа login + 6-значный код из письма.
-  // Покрывает оба сценария: подтверждение e-mail (EMAIL_NOT_VERIFIED) и 2FA.
-  // Если после подтверждения адреса включена 2FA, бэкенд вернёт новый
-  // challenge — поле остаётся открытым, пользователь вводит следующий код.
+  // Второй шаг входа при включённой 2FA: challenge из ответа login +
+  // 6-значный код из письма.
   const verifyTwoFactor = useCallback(async (challenge: string, code: string) => {
     try {
       const res = await api.post<{ token?: string; user?: User; requires2fa?: boolean; challenge?: string; error?: string }>('/auth/verify-2fa', { challenge, code });
@@ -279,7 +271,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const register = useCallback(async (email: string, password: string, fullName: string) => {
     try {
-      const res = await api.post<{ token?: string; user?: User; needsVerification?: boolean; message?: string }>(
+      const res = await api.post<{ token?: string; user?: User; message?: string }>(
         '/auth/register',
         { email, password, fullName },
       );
