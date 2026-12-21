@@ -1,16 +1,17 @@
 // ============================================================
-// Отправка почты (SMTP) — подтверждение e-mail и коды 2FA.
-// Реализация без внешних зависимостей: STARTTLS/SSL SMTP-клиент на
-// node:net / node:tls + node:crypto. Конфигурация через переменные
-// окружения (см. .env.example). Если SMTP не настроен, письма не
-// отправляются, но функциональность деградирует предсказуемо:
-// ссылка подтверждения печатается в лог сервера (dev-режим), а вход
-// с 2FA остаётся доступным по резервному способу — администратор может
-// отключить 2FA пользователю в админ-панели.
+// Отправка почты (SMTP) — коды подтверждения и 2FA.
+// Транспорт — nodemailer (полностью реализует SMTP-протокол: EHLO,
+// SIZE, pipelining, все механизмы AUTH — LOGIN/PLAIN/XOAUTH2 и др.).
+// Собственный «мини-клиент» на net/tls ранее определял поддержку AUTH
+// по подстрке «LOGIN» в ответе EHLO; современные серверы (Яндекс,
+// Gmail, Mail.ru) объявляют только «AUTH PLAIN» (иногда лишь после
+// строки SIZE/pipelining), из-за чего корректные настройки ошибочно
+// отвергались с сообщением «SMTP-сервер не поддерживает AUTH
+// LOGIN/PLAIN». Конфигурация через переменные окружения (см.
+// .env.example) и через админ-панель (app_settings). Если SMTP не
+// настроен, письма логируются (dev-режим).
 // ============================================================
-import * as net from 'node:net';
-import * as tls from 'node:tls';
-import { createConnection } from 'node:net';
+import nodemailer from 'nodemailer';
 
 // Конфигурация почты НЕ является неизменяемой: значения переменных окружения
 // служат только начальными («bootstrap»). Администратор может менять их «на
@@ -107,68 +108,67 @@ export async function applyRuntimeSettings(prisma: {
   cfg.from = m.mailFrom ?? cfg.user ?? envDefaults.from;
   if (!cfg.from) cfg.from = 'noreply@localhost';
   cfg.baseUrl = (m.appBaseUrl ?? envDefaults.baseUrl).replace(/\/+$/, '');
+  // Конфигурация изменилась — транспорт nodemailer будет пересоздан при следующей отправке
+  invalidateMailTransport();
 }
 
 function escapeHtml(s: string): string {
   return String(s).replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch] as string));
 }
 
-function readStream(stream: NodeJS.ReadableStream, onLine: (line: string) => void): () => void {
-  let buf = '';
-  const onData = (chunk: Buffer | string) => {
-    buf += chunk.toString('latin1');
-    let idx: number;
-    while ((idx = buf.indexOf('\r\n')) >= 0) {
-      const line = buf.slice(0, idx);
-      buf = buf.slice(idx + 2);
-      onLine(line);
-    }
-  };
-  stream.on('data', onData);
-  return () => stream.off('data', onData);
+
+// ---- nodemailer-транспорт -------------------------------------------------
+// Кэш транспорта: пересоздаётся при любом изменении конфигурации (env или
+// сохранение настроек в админ-панели -> applyRuntimeSettings инвалидирует кэш).
+let cachedTransporter: nodemailer.Transporter | null = null;
+let cachedSignature = '';
+
+function transportSignature(): string {
+  return [cfg.host, cfg.port, cfg.secure ? 'ssl' : 'starttls', cfg.user].join('|');
 }
 
-// Логирование без зависимостей (используется при повторной попытке SMTP)
-const log = {
-  warn: (...args: unknown[]) => console.warn('[mailer]', ...args),
-};
+function getTransporter(): nodemailer.Transporter {
+  const sig = transportSignature();
+  if (cachedTransporter && cachedSignature === sig) return cachedTransporter;
+  cachedTransporter = nodemailer.createTransport({
+    host: cfg.host,
+    port: cfg.port,
+    // secure:true -> SMTPS сразу (порт 465); false -> STARTTLS на 587/25
+    secure: cfg.secure,
+    auth: cfg.user && cfg.pass ? { user: cfg.user, pass: cfg.pass } : undefined,
+    // Яндекс/Gmail требуют корректный TLS SNI и проверку сертификата
+    tls: { servername: cfg.host },
+    connectionTimeout: 25_000,
+    greetingTimeout: 25_000,
+    socketTimeout: 30_000,
+  });
+  cachedSignature = sig;
+  return cachedTransporter;
+}
 
-// Минимальный синхронно-стилевой SMTP клиент. ВАЖНО: читает поток ПОЛНОСТЬЮ до
-// завершения ответа и возвращает строку (для EHLO — список возможностей через
-// \n). Прежняя реализация отписывалась от потока асинхронно и возвращала
-// массив строк, из-за чего на реальных серверах (Yandex) возникали рассинхрон
-// ответов и падения («письма не уходили»).
-async function smtpSession(
-  socket: net.Socket | tls.TLSSocket,
-  steps: Array<{ cmd?: string; expect: number | number[] }>,
-): Promise<string> {
-  const expected = (e: number | number[]) => (Array.isArray(e) ? e : [e]);
-  for (const step of steps) {
-    if (step.cmd !== undefined && step.cmd !== '') {
-      await new Promise<void>((resolve, reject) => {
-        socket.write(step.cmd! + '\r\n', (err) => (err ? reject(err) : resolve()));
-      });
-    }
-    const reply = await new Promise<string>((resolve, reject) => {
-      let acc = '';          // накопленный полный ответ (может быть многострочным)
-      const timer = setTimeout(() => { cleanup(); reject(new Error('SMTP timeout')); }, 20_000);
-      const cleanup = () => { clearTimeout(timer); off(); };
-      const off = readStream(socket, (line) => {
-        const code = Number(line.slice(0, 3));
-        if (!Number.isFinite(code)) return;   // посторонние строки игнорируем
-        acc += (acc ? '\n' : '') + line;
-        const last = line.length < 4 || line[3] !== '-'; // "250-..." — не последняя
-        if (!last) return;                    // ждём завершения многострочного ответа
-        cleanup();                            // ВАЖНО: отписка ДО резолва — нет гонок
-        if (expected(step.expect).includes(code)) resolve(acc);
-        else reject(new Error(`SMTP error: ${acc}`));
-      });
-      socket.once('error', (e) => { cleanup(); reject(e); });
-      socket.once('close', () => { cleanup(); reject(new Error('SMTP connection closed')); });
-    });
-    void reply;
+export function invalidateMailTransport(): void {
+  cachedTransporter = null;
+  cachedSignature = '';
+}
+
+// Человекочитаемая расшифровка ошибок nodemailer
+function describeSmtpError(e: unknown): Error {
+  const err = e as any;
+  const code = String(err?.code || '');
+  const resp = String(err?.response || '');
+  const msg = String(err?.message || err);
+  if (code === 'EAUTH') {
+    if (/535/i.test(resp)) return new Error('SMTP-авторизация отклонена (535): проверьте логин и пароль — для Яндекса/Mail.ru/Gmail нужен «пароль приложения», а не обычный пароль ящика');
+    return new Error(`SMTP-авторизация не удалась: ${resp || msg}`);
   }
-  return '';
+  if (code === 'ECONNECTION' || /connect|timeout/i.test(msg)) {
+    return new Error(`Не удалось подключиться к ${cfg.host}:${cfg.port} — проверьте хост/порт и что сервер не блокирует исходящие порты 25/465/587 (${msg})`);
+  }
+  if (code === 'ETLS' || /SSL|TLS|handshake/i.test(msg)) {
+    return new Error(`Ошибка TLS-рукопожатия с ${cfg.host}:${cfg.port} — для порта 465 включите «SSL», для 587/25 выключите (STARTTLS): ${msg}`);
+  }
+  if (/\b5\d\d\b/.test(resp)) return new Error(`SMTP-сервер отклонил письмо: ${resp}`);
+  return new Error(msg);
 }
 
 export async function sendEmail(to: string, subject: string, html: string, text?: string): Promise<void> {
@@ -177,144 +177,21 @@ export async function sendEmail(to: string, subject: string, html: string, text?
     return;
   }
 
-  const boundary = '----=_Chlenix_' + Math.random().toString(36).slice(2);
-  const headers = [
-    `Date: ${new Date().toUTCString()}`,
-    `From: ${cfg.from}`,
-    `To: ${to}`,
-    `Subject: ${subject.replace(/\r?\n/g, ' ')}`,
-    'MIME-Version: 1.0',
-    `Content-Type: multipart/alternative; boundary="${boundary}"`,
-  ].join('\r\n');
-  const body = [
-    `--${boundary}`,
-    'Content-Type: text/plain; charset=UTF-8',
-    '',
-    text ?? html.replace(/<[^>]+>/g, ' '),
-    `--${boundary}`,
-    'Content-Type: text/html; charset=UTF-8',
-    '',
-    html,
-    `--${boundary}--`,
-  ].join('\r\n');
-  // Заголовки и тело — в UTF-8. SMTP передаёт команды ASCII (\r\n), а письмо
-  // целиком отдаётся одним буфером, поэтому кириллица в теме/теле допустима.
-  const rawMessage = headers + '\r\n\r\n' + body;
-
-  // Одна полная попытка отправки на текущем сокете (уже TLS-готовом)
-  const deliverOnce = async (sock: net.Socket | tls.TLSSocket, ehlo?: string): Promise<void> => {
-    // EHLO выполняется ОДИН раз на сессию (после приветствия/STARTTLS); повторный
-    // EHLO до отправки — ошибка протокола, из-за которой часть серверов
-    // рассинхронизировалась и письма не уходили.
-    let caps = ehlo ?? '';
-    if (!caps) caps = await smtpSession(sock, [{ cmd: 'EHLO chlenix', expect: 250 }]);
-    // AUTH LOGIN (если заданы учётные данные). Механизм LOGIN ищем в списке
-    // возможностей («AUTH PLAIN LOGIN»); если объявлен только PLAIN — используем его.
-    if (cfg.user && cfg.pass) {
-      if (/\bLOGIN\b/i.test(caps)) {
-        await smtpSession(sock, [{ cmd: 'AUTH LOGIN', expect: 334 }]);
-        await smtpSession(sock, [{ cmd: Buffer.from(cfg.user, 'utf8').toString('base64'), expect: 334 }]);
-        await smtpSession(sock, [{ cmd: Buffer.from(cfg.pass, 'utf8').toString('base64'), expect: 235 }]);
-      } else if (/\bPLAIN\b/i.test(caps)) {
-        const token = Buffer.from('\0' + cfg.user + '\0' + cfg.pass, 'utf8').toString('base64');
-        await smtpSession(sock, [{ cmd: `AUTH PLAIN ${token}`, expect: 235 }]);
-      } else {
-        throw new Error('SMTP-сервер не поддерживает AUTH LOGIN/PLAIN (проверьте логин/порт; для Яндекса — пароль приложения)');
-      }
-    }
-    // 2) конверт + данные. Отправитель должен совпадать с логином ящика —
-    // иначе Яндекс отклоняет письмо (553). Если From не задан явно — берём user.
-    const fromAddr = cfg.from || cfg.user || 'noreply@localhost';
-    await smtpSession(sock, [{ cmd: `MAIL FROM:<${fromAddr}>`, expect: 250 }]);
-    await smtpSession(sock, [{ cmd: `RCPT TO:<${to}>`, expect: [250, 251] }]);
-    await smtpSession(sock, [{ cmd: 'DATA', expect: 354 }]);
-    // Точка в одиночной строке экранируется (dot-stuffing)
-    await smtpSession(sock, [{ cmd: rawMessage.replace(/^\./gm, '..') + '\r\n.', expect: 250 }]);
-    await smtpSession(sock, [{ cmd: 'QUIT', expect: 221 }]).catch(() => undefined);
-  };
-
-  const openPlain = () =>
-    new Promise<net.Socket>((resolve, reject) => {
-      const s = createConnection({ host: cfg.host, port: cfg.port });
-      s.once('connect', () => resolve(s));
-      s.once('error', reject);
-      s.setTimeout(25_000, () => { s.destroy(); reject(new Error(`SMTP connect timeout (${cfg.host}:${cfg.port})`)); });
+  const fromAddr = cfg.from && cfg.from !== 'noreply@localhost' ? cfg.from : (cfg.user || cfg.from);
+  try {
+    await getTransporter().sendMail({
+      from: fromAddr,
+      to,
+      subject,
+      text: text ?? html.replace(/<[^>]+>/g, ' '),
+      html,
     });
+    return;
+  } catch (e) {
+    throw describeSmtpError(e);
+  }
 
-  const upgradeTls = (sock: net.Socket, sni: string) =>
-    new Promise<tls.TLSSocket>((resolve, reject) => {
-      const ts = tls.connect({ socket: sock, servername: sni });
-      ts.once('secureConnect', () => resolve(ts));
-      ts.once('error', reject);
-      ts.setTimeout(25_000, () => { ts.destroy(); reject(new Error('SMTP TLS handshake timeout')); });
-    });
 
-  const run = async (): Promise<void> => {
-    let socket: net.Socket | tls.TLSSocket;
-    if (cfg.secure) {
-      // Порты 465/9440 — SMTPS (TLS сразу при подключении)
-      socket = await new Promise<tls.TLSSocket>((resolve, reject) => {
-        const ts = tls.connect({ host: cfg.host, port: cfg.port, servername: cfg.host });
-        ts.once('secureConnect', () => resolve(ts));
-        ts.once('error', reject);
-        ts.setTimeout(25_000, () => { ts.destroy(); reject(new Error(`SMTP TLS connect timeout (${cfg.host}:${cfg.port})`)); });
-      });
-    } else {
-      socket = await openPlain();
-    }
-    try {
-      // Приветствие сервера
-      await smtpSession(socket, [{ expect: 220 }]);
-      let prehello = '';
-      if (!cfg.secure) {
-        // STARTTLS: переход на шифрование внутри того же соединения.
-        // Яндекс на 587 требует обязательного TLS перед AUTH. Возможности
-        // сервера берём из первого EHLO и проверяем объявление STARTTLS —
-        // иначе получаем непонятную ошибку вместо явной подсказки.
-        prehello = await smtpSession(socket, [{ cmd: 'EHLO chlenix', expect: 250 }]);
-        if (!prehello.toUpperCase().includes('STARTTLS')) {
-          throw new Error(`Сервер ${cfg.host}:${cfg.port} не поддерживает STARTTLS — включите «SSL (порт 465)» в настройках почты`);
-        }
-        await smtpSession(socket, [{ cmd: 'STARTTLS', expect: 220 }]);
-        socket = await upgradeTls(socket as net.Socket, cfg.host);
-        // После TLS-рукопожатия возможности нужно запросить заново
-        prehello = await smtpSession(socket, [{ cmd: 'EHLO chlenix', expect: 250 }]);
-      } else {
-        prehello = await smtpSession(socket, [{ cmd: 'EHLO chlenix', expect: 250 }]);
-      }
-      try {
-        await deliverOnce(socket, prehello);
-      } catch (e) {
-        // Сессия после ошибки «грязная» — переподключаемся заново (свежий TLS +
-        // EHLO) и повторяем доставку один раз. Это лечит гонку/разрыв
-        // соединения, из-за которого письма молча не уходили.
-        log.warn?.('SMTP: первая попытка не удалась, переподключаемся', String((e as Error)?.message ?? e));
-        try { (socket as any).destroy?.(); } catch {}
-        socket = cfg.secure
-          ? await new Promise<tls.TLSSocket>((resolve, reject) => {
-              const ts = tls.connect({ host: cfg.host, port: cfg.port, servername: cfg.host });
-              ts.once('secureConnect', () => resolve(ts));
-              ts.once('error', reject);
-              ts.setTimeout(25_000, () => { ts.destroy(); reject(new Error('SMTP reconnect timeout')); });
-            })
-          : await openPlain();
-        await smtpSession(socket, [{ expect: 220 }]);
-        if (!cfg.secure) {
-          const h = await smtpSession(socket, [{ cmd: 'EHLO localhost', expect: 250 }]);
-          if (!h.toUpperCase().includes('STARTTLS')) throw new Error('Сервер не поддерживает STARTTLS — включите SSL (порт 465)');
-          await smtpSession(socket, [{ cmd: 'STARTTLS', expect: 220 }]);
-          socket = await upgradeTls(socket as net.Socket, cfg.host);
-        }
-        await deliverOnce(socket);
-      }
-      try { (socket as net.Socket).end(); } catch {}
-    } catch (e) {
-      try { (socket as net.Socket).destroy(); } catch {}
-      throw e;
-    }
-  };
-
-  await run();
 }
 
 // Письмо с 6-значным кодом подтверждения (регистрация / смена данных профиля).
