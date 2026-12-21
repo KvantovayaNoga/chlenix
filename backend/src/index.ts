@@ -1066,7 +1066,7 @@ function hashToken(userId: string, purpose: string, raw: string): string {
 const EMAIL_VERIFY_TTL_MS = 24 * 60 * 60 * 1000;   // ссылка действует сутки
 const TWO_FACTOR_TTL_MS = 10 * 60 * 1000;          // код 2FA — 10 минут
 
-async function sendVerifyEmail(user: any) {
+async function sendVerifyEmail(user: any, reqHeaders?: { get(name: string): string | null }) {
   const raw = crypto.randomBytes(32).toString('hex');
   await prisma.verificationToken.deleteMany({
     where: { userId: user.id, purpose: 'email_verify', usedAt: null },
@@ -1079,7 +1079,21 @@ async function sendVerifyEmail(user: any) {
       expiresAt: new Date(Date.now() + EMAIL_VERIFY_TTL_MS),
     },
   });
-  const base = getAppBaseUrl();
+  // Базовый URL для ссылки подтверждения. Если в админ-панели/.env он не
+  // задан — берём адрес, с которого пришёл запрос (X-Forwarded-* от nginx),
+  // чтобы письмо было кликабельным сразу после установки, без дополнительной
+  // настройки (иначе ссылка вела на localhost и подтверждение было невозможным).
+  let base = getAppBaseUrl();
+  if (!base) {
+    try {
+      const fwdProto = String(reqHeaders?.get?.('x-forwarded-proto') || '').split(',')[0].trim();
+      const fwdHost = String(reqHeaders?.get?.('x-forwarded-host') || reqHeaders?.get?.('host') || '').split(',')[0].trim();
+      if (fwdHost && !/^(localhost|127\.|0\.0\.0\.0|\[::1\])/i.test(fwdHost)) {
+        base = `${fwdProto || 'http'}://${fwdHost}`.replace(/\/+$/, '');
+      }
+    } catch { /* нет контекста запроса — остаёмся на env */ }
+  }
+  if (!base) base = '';
   const link = `${base}/verify-email?token=${encodeURIComponent(raw)}`;
   const mail = verifyEmailHtml(user.fullName, link);
   try {
@@ -1186,7 +1200,7 @@ app.post('/api/auth/login', async (c) => {
     let sentOk = false;
     if (!recent || Date.now() - recent.createdAt.getTime() > 60_000) {
       try {
-        await sendVerifyEmail(user);
+        await sendVerifyEmail(user, { get: (n: string) => c.req.header(n) ?? null });
         sentOk = isSmtpConfigured();
       } catch (e) {
         log.error('Вход: не удалось отправить письмо подтверждения', e);
@@ -1315,7 +1329,7 @@ app.post('/api/auth/resend-code', async (c) => {
   const user = await prisma.user.findUnique({ where: { email } });
   // Не раскрываем существование аккаунта; для уже подтверждённых — тихий ok
   if (user && user.isActive && !user.emailVerifiedAt) {
-    await sendVerifyEmail(user);
+    await sendVerifyEmail(user, { get: (n: string) => c.req.header(n) ?? null });
   }
   return c.json({ ok: true });
 });
@@ -1379,7 +1393,7 @@ app.post('/api/auth/register', async (c) => {
   // сессии, чтобы пользователь мог попасть в админ-панель и настроить почту.
   let mailSent = false;
   try {
-    await sendVerifyEmail(user);
+    await sendVerifyEmail(user, { get: (n: string) => c.req.header(n) ?? null });
     mailSent = isSmtpConfigured();
   } catch (e) {
     log.error('Регистрация: письмо подтверждения не отправлено', e);
@@ -1512,7 +1526,7 @@ app.post('/api/auth/me/resend-verification', authMiddleware, async (c) => {
   const user = await prisma.user.findUnique({ where: { id: me.userId } });
   if (!user) return c.json({ error: 'Пользователь не найден' }, 404);
   if (user.emailVerifiedAt) return c.json({ ok: true, alreadyVerified: true });
-  await sendVerifyEmail(user);
+  await sendVerifyEmail(user, { get: (n: string) => c.req.header(n) ?? null });
   return c.json({ ok: true });
 });
 
@@ -1897,7 +1911,7 @@ app.put('/api/users/:id', authMiddleware, async (c) => {
   // вход будет заблокирован (EMAIL_NOT_VERIFIED), пока пользователь не перейдёт
   // по ссылке. Текущая сессия сохраняется, чтобы не терять несохранённые данные.
   if (updateData.email) {
-    try { await sendVerifyEmail(user); } catch (e) { log.error('Не удалось отправить письмо подтверждения нового e-mail', e); }
+    try { await sendVerifyEmail(user, { get: (n: string) => c.req.header(n) ?? null }); } catch (e) { log.error('Не удалось отправить письмо подтверждения нового e-mail', e); }
   }
 
   return c.json(publicUser(user));
@@ -4605,6 +4619,27 @@ app.put('/api/settings/mail', authMiddleware, requireRole(['admin']), async (c) 
   // Мгновенное применение новых значений (без перезапуска процесса)
   await applyRuntimeSettings(prisma as any);
 
+  // Авто-проверка: если заданы хост, логин и пароль — сразу пробуем отправить
+  // тестовое письмо администратору. Это даёт обратную связь «на лету»: раньше
+  // ошибки SMTP (неверный пароль приложения, неправильный режим SSL/STARTTLS,
+  // заблокированный порт на сервере) были видны только при входе/регистрации,
+  // где система из-за этого блокировала пользователей без явной подсказки.
+  const adminRow = await prisma.user.findUnique({ where: { id: user.userId }, select: { email: true } });
+  let mailTest: { ok: boolean; error?: string } | null = null;
+  if (getMailConfigView().smtpHost && getMailConfigView().smtpUser && getMailConfigView().smtpPasswordSet && adminRow?.email) {
+    try {
+      await sendEmail(
+        adminRow.email,
+        'Chlenix: настройки почты сохранены',
+        `<p>Настройки SMTP сохранены и применены. Это тестовое письмо — значит почтовая рассылка работает: письма подтверждения e-mail и коды 2FA будут приходить.</p>`,
+        'Настройки SMTP сохранены, рассылка работает.',
+      );
+      mailTest = { ok: true };
+    } catch (e) {
+      mailTest = { ok: false, error: String((e as Error)?.message ?? e) };
+    }
+  }
+
   await writeAudit(
     { userId: user.userId, fullName: user.fullName },
     'settings' as any,
@@ -4615,7 +4650,7 @@ app.put('/api/settings/mail', authMiddleware, requireRole(['admin']), async (c) 
     c.req.header('x-forwarded-for') || c.req.header('x-real-ip'),
   ).catch(() => undefined);
 
-  return c.json({ ok: true, config: getMailConfigView() });
+  return c.json({ ok: true, config: getMailConfigView(), mailTest });
 });
 
 // POST /api/settings/mail/test — проверка подключения: шлёт тестовое письмо

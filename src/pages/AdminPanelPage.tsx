@@ -86,8 +86,17 @@ function MailSettingsSection() {
     setSaving(true);
     setFeedback(null);
     try {
-      await api.put('/settings/mail', form);
-      setFeedback({ type: 'success', text: 'Настройки сохранены и применены немедленно — без перезапуска сервера.' });
+      const res = await api.put<{ ok: boolean; mailTest?: { ok: boolean; error?: string } | null }>('/settings/mail', form);
+      if (res.mailTest && !res.mailTest.ok) {
+        setFeedback({
+          type: 'error',
+          text: `Настройки сохранены, но тестовое письмо НЕ отправлено: ${res.mailTest.error}. Частые причины для Яндекса: нужен «пароль приложения» (не обычный пароль ящика), порт 465 — с включённым SSL либо 587 — с STARTTLS; также проверьте, что сервер не блокирует исходящие порты 25/465/587.`,
+        });
+      } else if (res.mailTest?.ok) {
+        setFeedback({ type: 'success', text: 'Настройки сохранены и применены немедленно. Тестовое письмо отправлено на ваш e-mail — рассылка работает.' });
+      } else {
+        setFeedback({ type: 'success', text: 'Настройки сохранены и применены немедленно — без перезапуска сервера.' });
+      }
       await load();
     } catch (e) {
       setFeedback({ type: 'error', text: e instanceof ApiError ? e.message : 'Не удалось сохранить настройки' });

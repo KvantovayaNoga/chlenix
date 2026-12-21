@@ -1,7 +1,8 @@
 import { useState } from 'react';
 import { Link, useNavigate } from '../router';
 import { useAuthStore } from '../store/authStore';
-import { Building2, LogIn, Eye, EyeOff } from 'lucide-react';
+import { api } from '../api/client';
+import { Building2, LogIn, Eye, EyeOff, MailWarning, RefreshCw } from 'lucide-react';
 
 export function LoginPage() {
   const [email, setEmail] = useState('');
@@ -9,6 +10,11 @@ export function LoginPage() {
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+  // E-mail не подтверждён (403 EMAIL_NOT_VERIFIED): показываем отдельный
+  // баннер с кнопкой повторной отправки письма вместо голой красной ошибки.
+  const [needsVerification, setNeedsVerification] = useState(false);
+  const [resending, setResending] = useState(false);
+  const [resent, setResent] = useState('');
   // sessionNotice — причина мгновенного сброса сессии (например, админ
   // заблокировал учётную запись пользователя — п.4). Показываем баннером и
   // очищаем, чтобы сообщение не повторялось после повторного входа.
@@ -18,6 +24,8 @@ export function LoginPage() {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    setNeedsVerification(false);
+    setResent('');
     setLoading(true);
     const result = await login(email, password);
     setLoading(false);
@@ -25,6 +33,21 @@ export function LoginPage() {
       navigate('/servers');
     } else {
       setError(result.error || 'Ошибка входа');
+      if (result.needsVerification) setNeedsVerification(true);
+    }
+  };
+
+  const handleResend = async () => {
+    if (!email) return;
+    setResending(true);
+    setResent('');
+    try {
+      await api.post('/auth/resend-code', { email });
+      setResent('Письмо с новой ссылкой подтверждения отправлено. Проверьте почту (и папку «Спам»). Ссылка действует 24 часа.');
+    } catch {
+      setResent('Не удалось отправить письмо. Проверьте настройки SMTP в админ-панели или обратитесь к администратору.');
+    } finally {
+      setResending(false);
     }
   };
 
@@ -59,6 +82,31 @@ export function LoginPage() {
           {error && (
             <div className="mb-4 p-3 bg-red-50 dark:bg-red-900/30 border border-red-200 dark:border-red-800 rounded-lg text-red-600 dark:text-red-300 text-sm">
               {error}
+            </div>
+          )}
+
+          {needsVerification && (
+            <div className="mb-4 p-4 bg-indigo-50 dark:bg-indigo-900/20 border border-indigo-200 dark:border-indigo-800 rounded-lg text-sm space-y-3">
+              <div className="flex items-start gap-2 text-indigo-700 dark:text-indigo-300">
+                <MailWarning className="w-5 h-5 shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-medium">Требуется подтвердить e-mail</p>
+                  <p className="mt-1 text-indigo-600/90 dark:text-indigo-300/80">
+                    Мы отправили письмо со ссылкой «Подтвердить e-mail» на указанный адрес.
+                    Откройте её в письме — после подтверждения вход станет доступен.
+                  </p>
+                </div>
+              </div>
+              {resent && <p className="text-xs text-gray-600 dark:text-gray-300">{resent}</p>}
+              <button
+                type="button"
+                onClick={() => void handleResend()}
+                disabled={resending}
+                className="inline-flex items-center gap-2 text-xs font-medium text-indigo-700 dark:text-indigo-300 underline underline-offset-2 hover:opacity-80 disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${resending ? 'animate-spin' : ''}`} />
+                {resending ? 'Отправляем…' : 'Отправить письмо повторно'}
+              </button>
             </div>
           )}
 

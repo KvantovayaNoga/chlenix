@@ -90,7 +90,18 @@ export async function applyRuntimeSettings(prisma: {
 
   cfg.host = m.smtpHost ?? envDefaults.host;
   cfg.port = m.smtpPort ? Number(m.smtpPort) || envDefaults.port : envDefaults.port;
-  cfg.secure = m.smtpSecure ? /^(1|true|yes)$/i.test(m.smtpSecure) : (m.smtpPort ? false : envDefaults.secure);
+  // Если администратор явно не переключал чекбокс SSL, режим определяется по
+  // порту так же, как при bootstrap из переменных окружения: порт 465 — SMTPS
+  // (TLS сразу), 587/25 — STARTTLS. Раньше при сохранении формы без явного
+  // smtpSecure всегда включался STARTTLS, и корректные настройки Яндекса на
+  // порту 465 («SSL») после любого последующего сохранения молча ломались:
+  // TLS-рукопожатие на 465 не проходило, письма не отправлялись, а вход и
+  // регистрация оставались заблокированы требованием подтверждения e-mail.
+  cfg.secure = m.smtpSecure
+    ? /^(1|true|yes)$/i.test(m.smtpSecure)
+    : m.smtpPort
+      ? Number(m.smtpPort) === 465 || /^(1|true|yes)$/i.test(process.env.SMTP_SECURE || '')
+      : envDefaults.secure;
   cfg.user = m.smtpUser ?? envDefaults.user;
   cfg.pass = m.smtpPassword ?? envDefaults.pass;
   cfg.from = m.mailFrom ?? cfg.user ?? envDefaults.from;
