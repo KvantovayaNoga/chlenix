@@ -200,9 +200,43 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => window.removeEventListener('chlenix:unauthorized', onUnauthorized);
   }, []);
 
+  // Вход. Возможные исходы бэкенда:
+  // - успех: { token, user } — сразу выпускаем сессию;
+  // - e-mail не подтверждён: 403 { code: 'EMAIL_NOT_VERIFIED' } — возвращаем
+  //   needsVerification, страница логина покажет подсказку и кнопку «повторно
+  //   отправить письмо»;
+  // - включена 2FA по e-mail: 200 { requires2fa, challenge } — возвращаем
+  //   challenge, клиент запросит код (verifyTwoFactor).
   const login = useCallback(async (email: string, password: string) => {
     try {
-      const res = await api.post<{ token: string; user: User }>('/auth/login', { email, password });
+      const res = await api.post<{ token?: string; user?: User; requires2fa?: boolean; challenge?: string; error?: string; code?: string }>(
+        '/auth/login',
+        { email, password },
+      );
+      if (res.requires2fa && res.challenge) {
+        return { success: false, requires2fa: true, challenge: res.challenge, error: res.error };
+      }
+      if (!res.token || !res.user) {
+        return { success: false, error: res.error ?? 'Неожиданный ответ сервера' };
+      }
+      setToken(res.token);
+      syncThemeFromProfile(res.user.theme);
+      setCurrentUser(res.user);
+      setInitialized(true);
+      return { success: true };
+    } catch (e) {
+      if (e instanceof ApiError && ((e as any).code === 'EMAIL_NOT_VERIFIED' || /подтверд/i.test(e.message))) {
+        return { success: false, needsVerification: true, error: e.message };
+      }
+      return { success: false, error: e instanceof ApiError ? e.message : 'Сервер недоступен' };
+    }
+  }, []);
+
+  // Второй шаг входа при 2FA по e-mail: challenge из ответа login + 6-значный
+  // код из письма. Успех — выпускаем сессию как при обычном входе.
+  const verifyTwoFactor = useCallback(async (challenge: string, code: string) => {
+    try {
+      const res = await api.post<{ token: string; user: User }>('/auth/verify-2fa', { challenge, code });
       setToken(res.token);
       syncThemeFromProfile(res.user.theme);
       setCurrentUser(res.user);
@@ -215,10 +249,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const register = useCallback(async (email: string, password: string, fullName: string) => {
     try {
-      const res = await api.post<{ token: string; user: User }>(
+      const res = await api.post<{ token?: string; user?: User; needsVerification?: boolean; message?: string }>(
         '/auth/register',
         { email, password, fullName },
       );
+      // Подтверждение e-mail обязательно: аккаунт создан, но токен не выдаётся,
+      // пока адрес не подтверждён ссылкой из письма.
+      if (res.needsVerification || !res.token || !res.user) {
+        return { success: true, needsVerification: true, message: res.message ?? 'Аккаунт создан. Проверьте почту и подтвердите адрес e-mail, затем войдите.' };
+      }
       setToken(res.token);
       syncThemeFromProfile(res.user.theme);
       setCurrentUser(res.user);
@@ -328,6 +367,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       bootstrapping,
       bootstrap,
       login,
+      verifyTwoFactor,
       register,
       logout,
       refreshUsers,
@@ -394,7 +434,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       sessionNotice,
       clearSessionNotice: () => setSessionNotice(null),
     }),
-    [currentUser, users, isAuthenticated, initialized, bootstrapping, bootstrap, login, register, logout, refreshUsers, addUser, updateUser, deleteUser, setTheme, switchOrganization, isAdminUser, uiRole, impersonatedRole, setImpersonatedRole, sessionNotice],
+    [currentUser, users, isAuthenticated, initialized, bootstrapping, bootstrap, login, verifyTwoFactor, register, logout, refreshUsers, addUser, updateUser, deleteUser, setTheme, switchOrganization, isAdminUser, uiRole, impersonatedRole, setImpersonatedRole, sessionNotice],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
@@ -410,6 +450,7 @@ const authFallback: AuthState = {
   bootstrapping: false,
   bootstrap: async () => {},
   login: async () => ({ success: false, error: 'Сервер недоступен' }),
+  verifyTwoFactor: async () => ({ success: false, error: 'Сервер недоступен' }),
   register: async () => ({ success: false, error: 'Сервер недоступен' }),
   logout: () => {},
   refreshUsers: async () => {},

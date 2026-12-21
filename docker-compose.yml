@@ -49,6 +49,16 @@ services:
       JWT_SECRET: "${JWT_SECRET:?set JWT_SECRET in .env (generate: openssl rand -base64 48)}"
       JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-7d}
       CORS_ORIGIN: ${CORS_ORIGIN:-*}
+      # Почта (SMTP): значения из .env служат только начальными — администратор
+      # может менять их «на лету» в Админ-панели (сохраняются в БД, применяются
+      # без перезапуска контейнеров).
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_SECURE: ${SMTP_SECURE:-}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: "${SMTP_PASS:-}"
+      MAIL_FROM: ${MAIL_FROM:-}
+      APP_BASE_URL: ${APP_BASE_URL:-}
     depends_on:
       postgres:
         condition: service_healthy

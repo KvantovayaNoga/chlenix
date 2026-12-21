@@ -624,6 +624,21 @@ enum AuditAction {
   unassign
   login
   logout
+  settings
+}
+
+// ============================================================
+// Настройки приложения (правятся администратором «на лету» через
+// админ-панель, применяются без перезапуска сервера). Ключ — имя
+// настройки (smtpHost, smtpPort, ...), значение — строка.
+// ============================================================
+model AppSetting {
+  key       String   @id
+  value     String?  @db.Text
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at")
+  updatedBy String?  @map("updated_by")
+
+  @@map("app_settings")
 }
 
 // ============================================================

@@ -12,18 +12,90 @@ import * as net from 'node:net';
 import * as tls from 'node:tls';
 import { createConnection } from 'node:net';
 
-const SMTP_HOST = process.env.SMTP_HOST || '';
-const SMTP_PORT = Number(process.env.SMTP_PORT || 587);
-// secure: true — сразу TLS (обычно порт 465); false — STARTTLS на 587/25
-const SMTP_SECURE = /^(1|true|yes)$/i.test(process.env.SMTP_SECURE || (SMTP_PORT === 465 ? 'true' : 'false'));
-const SMTP_USER = process.env.SMTP_USER || '';
-const SMTP_PASS = process.env.SMTP_PASS || '';
-export const MAIL_FROM = process.env.MAIL_FROM || SMTP_USER || 'noreply@localhost';
-// Базовый URL фронтенда для кнопки подтверждения в письме
-export const APP_BASE_URL = (process.env.APP_BASE_URL || '').replace(/\/+$/, '');
+// Конфигурация почты НЕ является неизменяемой: значения переменных окружения
+// служат только начальными («bootstrap»). Администратор может менять их «на
+// лету» через админ-панель (таблица app_settings, эндпоинты /api/settings/mail)
+// — applyRuntimeSettings() перечитывает настройки из БД при старте сервера и
+// после каждого сохранения. Новые значения применяются немедленно, БЕЗ
+// перезапуска контейнеров.
+interface MailConfig {
+  host: string;
+  port: number;
+  secure: boolean;
+  user: string;
+  pass: string;
+  from: string;
+  baseUrl: string;
+}
+
+const cfg: MailConfig = {
+  host: process.env.SMTP_HOST || '',
+  port: Number(process.env.SMTP_PORT || 587),
+  // secure: true — сразу TLS (обычно порт 465); false — STARTTLS на 587/25
+  secure: /^(1|true|yes)$/i.test(process.env.SMTP_SECURE || (Number(process.env.SMTP_PORT || 587) === 465 ? 'true' : 'false')),
+  user: process.env.SMTP_USER || '',
+  pass: process.env.SMTP_PASS || '',
+  from: process.env.MAIL_FROM || process.env.SMTP_USER || 'noreply@localhost',
+  baseUrl: (process.env.APP_BASE_URL || '').replace(/\/+$/, ''),
+};
+
+// Базовый URL фронтенда для кнопки подтверждения в письме (геттер — чтобы
+// учитывались изменения, сделанные администратором через админ-панель)
+export function getAppBaseUrl(): string {
+  return cfg.baseUrl;
+}
 
 export function isSmtpConfigured(): boolean {
-  return !!SMTP_HOST;
+  return !!cfg.host;
+}
+
+// Публичный снимок конфигурации для админ-панели (пароль не отдаётся наружу —
+// только признак «задан»)
+export function getMailConfigView() {
+  return {
+    smtpHost: cfg.host,
+    smtpPort: String(cfg.port),
+    smtpSecure: cfg.secure ? 'true' : 'false',
+    smtpUser: cfg.user,
+    smtpPasswordSet: !!cfg.pass,
+    mailFrom: cfg.from,
+    appBaseUrl: cfg.baseUrl,
+  };
+}
+
+// Применяет переопределения из таблицы app_settings поверх текущих значений.
+// Пустая строка означает «сбросить к значению из переменных окружения».
+export async function applyRuntimeSettings(prisma: {
+  appSetting: { findMany: (a: any) => Promise<Array<{ key: string; value: string | null }>> };
+}): Promise<void> {
+  let rows: Array<{ key: string; value: string | null }> = [];
+  try {
+    rows = await prisma.appSetting.findMany({});
+  } catch {
+    // Таблица ещё не создана (миграция не применена) — остаёмся на env
+    return;
+  }
+  const m: Record<string, string> = {};
+  for (const r of rows) if (r.value !== null && r.value !== '') m[r.key] = r.value;
+
+  const envDefaults: MailConfig = {
+    host: process.env.SMTP_HOST || '',
+    port: Number(process.env.SMTP_PORT || 587),
+    secure: /^(1|true|yes)$/i.test(process.env.SMTP_SECURE || (Number(process.env.SMTP_PORT || 587) === 465 ? 'true' : 'false')),
+    user: process.env.SMTP_USER || '',
+    pass: process.env.SMTP_PASS || '',
+    from: process.env.MAIL_FROM || process.env.SMTP_USER || 'noreply@localhost',
+    baseUrl: (process.env.APP_BASE_URL || '').replace(/\/+$/, ''),
+  };
+
+  cfg.host = m.smtpHost ?? envDefaults.host;
+  cfg.port = m.smtpPort ? Number(m.smtpPort) || envDefaults.port : envDefaults.port;
+  cfg.secure = m.smtpSecure ? /^(1|true|yes)$/i.test(m.smtpSecure) : (m.smtpPort ? false : envDefaults.secure);
+  cfg.user = m.smtpUser ?? envDefaults.user;
+  cfg.pass = m.smtpPassword ?? envDefaults.pass;
+  cfg.from = m.mailFrom ?? cfg.user ?? envDefaults.from;
+  if (!cfg.from) cfg.from = 'noreply@localhost';
+  cfg.baseUrl = (m.appBaseUrl ?? envDefaults.baseUrl).replace(/\/+$/, '');
 }
 
 function escapeHtml(s: string): string {
@@ -92,7 +164,7 @@ export async function sendEmail(to: string, subject: string, html: string, text?
   const boundary = '----=_Chlenix_' + Math.random().toString(36).slice(2);
   const headers = [
     `Date: ${new Date().toUTCString()}`,
-    `From: ${MAIL_FROM}`,
+    `From: ${cfg.from}`,
     `To: ${to}`,
     `Subject: ${subject.replace(/\r?\n/g, ' ')}`,
     'MIME-Version: 1.0',
@@ -111,13 +183,13 @@ export async function sendEmail(to: string, subject: string, html: string, text?
   ].join('\r\n');
   const message = headers + '\r\n\r\n' + body;
 
-  let socket: net.Socket | tls.TLSSocket = SMTP_SECURE
-    ? tls.connect({ host: SMTP_HOST, port: SMTP_PORT, servername: SMTP_HOST })
-    : createConnection({ host: SMTP_HOST, port: SMTP_PORT });
+  let socket: net.Socket | tls.TLSSocket = cfg.secure
+    ? tls.connect({ host: cfg.host, port: cfg.port, servername: cfg.host })
+    : createConnection({ host: cfg.host, port: cfg.port });
 
   await new Promise<void>((resolve, reject) => {
     const fail = (e: unknown) => { try { socket.destroy(); } catch {} reject(e instanceof Error ? e : new Error(String(e))); };
-    socket.once(SMTP_SECURE ? 'secureConnect' : 'connect', async () => {
+    socket.once(cfg.secure ? 'secureConnect' : 'connect', async () => {
       try {
         const domain = 'chlenix';
         // 1) приветствие сервера
@@ -125,23 +197,23 @@ export async function sendEmail(to: string, subject: string, html: string, text?
         // 2) EHLO
         await smtpSession(socket, [{ cmd: `EHLO ${domain}`, expect: 250 }]);
         // 3) STARTTLS для незашифрованного соединения, если сервер поддерживает
-        if (!SMTP_SECURE) {
+        if (!cfg.secure) {
           const hello = await smtpSession(socket, [{ cmd: 'STARTTLS', expect: 220 }]);
           void hello;
           socket = await new Promise<tls.TLSSocket>((res, rej) => {
-            const ts = tls.connect({ socket, servername: SMTP_HOST }, () => res(ts));
+            const ts = tls.connect({ socket, servername: cfg.host }, () => res(ts));
             ts.once('error', rej);
           });
           await smtpSession(socket, [{ cmd: `EHLO ${domain}`, expect: 250 }]);
         }
         // 4) AUTH LOGIN (если заданы учётные данные)
-        if (SMTP_USER && SMTP_PASS) {
+        if (cfg.user && cfg.pass) {
           await smtpSession(socket, [{ cmd: 'AUTH LOGIN', expect: 334 }]);
-          await smtpSession(socket, [{ cmd: Buffer.from(SMTP_USER, 'utf8').toString('base64'), expect: 334 }]);
-          await smtpSession(socket, [{ cmd: Buffer.from(SMTP_PASS, 'utf8').toString('base64'), expect: 235 }]);
+          await smtpSession(socket, [{ cmd: Buffer.from(cfg.user, 'utf8').toString('base64'), expect: 334 }]);
+          await smtpSession(socket, [{ cmd: Buffer.from(cfg.pass, 'utf8').toString('base64'), expect: 235 }]);
         }
         // 5) конверт + данные + завершение
-        await smtpSession(socket, [{ cmd: `MAIL FROM:<${MAIL_FROM}>`, expect: 250 }]);
+        await smtpSession(socket, [{ cmd: `MAIL FROM:<${cfg.from}>`, expect: 250 }]);
         await smtpSession(socket, [{ cmd: `RCPT TO:<${to}>`, expect: 250 }]);
         await smtpSession(socket, [{ cmd: 'DATA', expect: 354 }]);
         // Точка в одиночной строке экранируется (dot-stuffing)
