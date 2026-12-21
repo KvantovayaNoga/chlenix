@@ -24,3 +24,8 @@ coverage/
 htmlcov/
 .coverage
 tsconfig.tsbuildinfo
+
+# test artifacts
+backend/dist_test/
+backend/test-*.pem
+backend/test-mail.cjs
