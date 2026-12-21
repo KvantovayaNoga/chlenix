@@ -21,11 +21,17 @@ export class ApiError extends Error {
   status: number;
   /** Машина-читаемый код ошибки из тела ответа (например EMAIL_NOT_VERIFIED) */
   code?: string;
-  constructor(message: string, status: number, code?: string) {
+  /**
+   * Полный объект ошибки/ответа из тела (для 403 EMAIL_NOT_VERIFIED несёт
+   * challenge — одноразовый сеанс ввода 6-значного кода на странице входа).
+   */
+  data?: any;
+  constructor(message: string, status: number, code?: string, data?: any) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
+    this.data = data;
   }
 }
 
@@ -97,7 +103,7 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
       setToken(null);
       window.dispatchEvent(new CustomEvent('chlenix:unauthorized', { detail: data?.error }));
     }
-    throw new ApiError(data?.error || `Ошибка запроса (${response.status})`, response.status, data?.code);
+    throw new ApiError(data?.error || `Ошибка запроса (${response.status})`, response.status, data?.code, data);
   }
 
   return data as T;

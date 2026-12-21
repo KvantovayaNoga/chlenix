@@ -1601,6 +1601,20 @@ async function getPendingProfileChange(userId: string): Promise<{ data: Record<s
   }
 }
 
+// Ответ GET /auth/me: если у пользователя есть активная (не просроченная)
+// заявка смены данных/e-mail — добавляем emailChangePending/pendingEmail,
+// чтобы профиль показал поле «Код проверки» даже после перезагрузки страницы.
+async function withPendingProfile(userPub: any) {
+  try {
+    const pending = await getPendingProfileChange(userPub.id);
+    if (pending && typeof pending.data.email === 'string'
+        && Date.now() - new Date(pending.createdAt).getTime() <= PENDING_PROFILE_TTL_MS) {
+      return { ...userPub, emailChangePending: true, pendingEmail: pending.data.email };
+    }
+  } catch { /* не критично */ }
+  return userPub;
+}
+
 async function clearPendingProfileChange(userId: string): Promise<void> {
   await prisma.appSetting.deleteMany({ where: { key: `pending_profile:${userId}` } });
 }

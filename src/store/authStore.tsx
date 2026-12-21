@@ -25,8 +25,20 @@ interface AuthState {
 
   bootstrap: () => Promise<void>;
   login: (email: string, password: string) => Promise<{ success: boolean; error?: string; needsVerification?: boolean; requires2fa?: boolean; challenge?: string }>;
-  verifyTwoFactor: (challenge: string, code: string) => Promise<{ success: boolean; error?: string }>;
+  verifyTwoFactor: (challenge: string, code: string) => Promise<{ success: boolean; error?: string; requires2fa?: boolean; challenge?: string }>;
+  /** Повторная отправка кода второго шага входа (2FA / подтверждение e-mail) */
+  resendLoginCode: (challenge?: string, email?: string) => Promise<{ success: boolean; error?: string }>;
   register: (email: string, password: string, fullName: string) => Promise<{ success: boolean; error?: string; needsVerification?: boolean; message?: string }>;
+  /** Применить смену данных профиля по 6-значному коду из письма */
+  confirmProfile: (code: string) => Promise<{ success: boolean; error?: string }>;
+  /** Повторно отправить код подтверждения смены профиля */
+  resendProfileCode: () => Promise<{ success: boolean; error?: string }>;
+  /** Включить/отключить двухфакторную аутентификацию по e-mail */
+  setTwoFactor: (enabled: boolean) => Promise<{ success: boolean; error?: string; twoFactorEnabled?: boolean }>;
+  /** Подтвердить смену e-mail (своя или чужая учётная запись) кодом с НОВОГО адреса */
+  confirmUserEmail: (id: string, code: string) => Promise<{ success: boolean; error?: string }>;
+  /** Повторно отправить код подтверждения смены e-mail пользователя id */
+  resendUserEmailCode: (id: string) => Promise<{ success: boolean; error?: string }>;
   logout: () => void;
   refreshUsers: () => Promise<void>;
   addUser: (data: { email: string; password: string; fullName: string; role: UserRole; isActive?: boolean; organizationId?: string | null }) => Promise<{ success: boolean; error?: string }>;
@@ -200,13 +212,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => window.removeEventListener('chlenix:unauthorized', onUnauthorized);
   }, []);
 
-  // Вход. Возможные исходы бэкенда:
+  // Вход. Возможные исходы бэкенда (подтверждения — ТОЛЬКО 6-значными
+  // цифровыми кодами на e-mail, никаких ссылок из писем):
   // - успех: { token, user } — сразу выпускаем сессию;
-  // - e-mail не подтверждён: 403 { code: 'EMAIL_NOT_VERIFIED' } — возвращаем
-  //   needsVerification, страница логина покажет подсказку и кнопку «повторно
-  //   отправить письмо»;
-  // - включена 2FA по e-mail: 200 { requires2fa, challenge } — возвращаем
-  //   challenge, клиент запросит код (verifyTwoFactor).
+  // - включена 2FA (или e-mail ещё не подтверждён): 200 { requires2fa, challenge }
+  //   либо 403 { code: 'EMAIL_NOT_VERIFIED', challenge } — возвращаем challenge,
+  //   страница логина покажет поле «Код проверки» (verifyTwoFactor).
   const login = useCallback(async (email: string, password: string) => {
     try {
       const res = await api.post<{ token?: string; user?: User; requires2fa?: boolean; challenge?: string; error?: string; code?: string }>(
@@ -226,21 +237,40 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       return { success: true };
     } catch (e) {
       if (e instanceof ApiError && ((e as any).code === 'EMAIL_NOT_VERIFIED' || /подтверд/i.test(e.message))) {
-        return { success: false, needsVerification: true, error: e.message };
+        // challenge из тела 403 — сеанс ввода кода подтверждения адреса
+        return { success: false, needsVerification: true, requires2fa: true, challenge: e.data?.challenge, error: e.message };
       }
       return { success: false, error: e instanceof ApiError ? e.message : 'Сервер недоступен' };
     }
   }, []);
 
-  // Второй шаг входа при 2FA по e-mail: challenge из ответа login + 6-значный
-  // код из письма. Успех — выпускаем сессию как при обычном входе.
+  // Второй шаг входа: challenge из ответа login + 6-значный код из письма.
+  // Покрывает оба сценария: подтверждение e-mail (EMAIL_NOT_VERIFIED) и 2FA.
+  // Если после подтверждения адреса включена 2FA, бэкенд вернёт новый
+  // challenge — поле остаётся открытым, пользователь вводит следующий код.
   const verifyTwoFactor = useCallback(async (challenge: string, code: string) => {
     try {
-      const res = await api.post<{ token: string; user: User }>('/auth/verify-2fa', { challenge, code });
+      const res = await api.post<{ token?: string; user?: User; requires2fa?: boolean; challenge?: string; error?: string }>('/auth/verify-2fa', { challenge, code });
+      if (res.requires2fa && res.challenge) {
+        return { success: false, requires2fa: true, challenge: res.challenge, error: res.error };
+      }
+      if (!res.token || !res.user) {
+        return { success: false, error: res.error ?? 'Неожиданный ответ сервера' };
+      }
       setToken(res.token);
       syncThemeFromProfile(res.user.theme);
       setCurrentUser(res.user);
       setInitialized(true);
+      return { success: true };
+    } catch (e) {
+      return { success: false, error: e instanceof ApiError ? e.message : 'Сервер недоступен' };
+    }
+  }, []);
+
+  // Повторная отправка кода второго шага входа (по challenge либо email).
+  const resendLoginCode = useCallback(async (challenge?: string, email?: string) => {
+    try {
+      await api.post('/auth/resend-code', challenge ? { challenge } : { email });
       return { success: true };
     } catch (e) {
       return { success: false, error: e instanceof ApiError ? e.message : 'Сервер недоступен' };
@@ -253,21 +283,73 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         '/auth/register',
         { email, password, fullName },
       );
-      // Подтверждение e-mail обязательно: обычно токен не выдаётся, пока адрес
-      // не подтверждён ссылкой из письма. ИСКЛЮЧЕНИЕ (анти-blocker): если SMTP
-      // не настроен/письмо не ушло, бэкенд возвращает токен — пускаем в систему,
-      // чтобы админ мог настроить почту и подтвердить адрес из профиля.
+      // Регистрация БЕЗ подтверждения по ссылке: аккаунт создаётся сразу
+      // активным и подтверждённым, токен выдаётся в том же ответе —
+      // пользователь входит в систему немедленно.
       if (res.token && res.user) {
         setToken(res.token);
         syncThemeFromProfile(res.user.theme);
         setCurrentUser(res.user);
         setInitialized(true);
-        return { success: true, needsVerification: true, message: res.message };
+        return { success: true, message: res.message };
       }
-      return { success: true, needsVerification: true, message: res.message ?? 'Аккаунт создан. Проверьте почту и подтвердите адрес e-mail, затем войдите.' };
+      return { success: false, error: res.message ?? 'Регистрация не удалась. Попробуйте ещё раз.' };
     } catch (e) {
       return { success: false, error: e instanceof ApiError ? e.message : 'Сервер недоступен' };
     }
+  }, []);
+
+  // Применить смену данных профиля по 6-значному коду из письма (на новый e-mail).
+  const confirmProfile = useCallback(async (code: string) => {
+    try {
+      const updated = await api.post<User>('/users/me/confirm-profile', { code });
+      syncThemeFromProfile(updated.theme);
+      setCurrentUser(updated);
+      void refreshUsers();
+      return { success: true };
+    } catch (e) {
+      return { success: false, error: e instanceof ApiError ? e.message : 'Сервер недоступен' };
+    }
+  }, [refreshUsers]);
+
+  // Повторно отправить код подтверждения смены профиля.
+  const resendProfileCode = useCallback(async () => {
+    try {
+      await api.post('/users/me/resend-profile-code');
+      return { success: true };
+    } catch (e) {
+      return { success: false, error: e instanceof ApiError ? e.message : 'Сервер недоступен' };
+    }
+  }, []);
+
+  // Включение/отключение 2FA по e-mail (PATCH /auth/me/2fa).
+  const setTwoFactor = useCallback(async (enabled: boolean) => {
+    try {
+      const res = await api.patch<{ ok: boolean; twoFactorEnabled: boolean }>('/auth/me/2fa', { enabled });
+      setCurrentUser((prev) => (prev ? { ...prev, twoFactorEnabled: res.twoFactorEnabled } : prev));
+      void refreshUsers();
+      return { success: true, twoFactorEnabled: res.twoFactorEnabled };
+    } catch (e) {
+      return { success: false, error: e instanceof ApiError ? e.message : 'Сервер недоступен' };
+    }
+  }, [refreshUsers]);
+
+  // Подтверждение смены e-mail пользователя id кодом с НОВОГО адреса
+  // (используется админом в «Пользователях» и в чужом профиле).
+  const confirmUserEmail = useCallback(async (id: string, code: string) => {
+    const result = await call(() => api.post(`/users/${id}/confirm-email`, { code }));
+    if (result.success) {
+      await refreshUsers();
+      try {
+        const me = await api.get<User>('/auth/me');
+        setCurrentUser(me);
+      } catch { /* сессия будет обработана клиентом API */ }
+    }
+    return result;
+  }, [refreshUsers]);
+
+  const resendUserEmailCode = useCallback(async (id: string) => {
+    return call(() => api.post(`/users/${id}/resend-email-code`));
   }, []);
 
   // Переключение активной организации: backend перевыпускает JWT с новой организацией.
@@ -370,7 +452,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       bootstrap,
       login,
       verifyTwoFactor,
+      resendLoginCode,
       register,
+      confirmProfile,
+      resendProfileCode,
+      setTwoFactor,
+      confirmUserEmail,
+      resendUserEmailCode,
       logout,
       refreshUsers,
       addUser,
@@ -436,7 +524,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       sessionNotice,
       clearSessionNotice: () => setSessionNotice(null),
     }),
-    [currentUser, users, isAuthenticated, initialized, bootstrapping, bootstrap, login, verifyTwoFactor, register, logout, refreshUsers, addUser, updateUser, deleteUser, setTheme, switchOrganization, isAdminUser, uiRole, impersonatedRole, setImpersonatedRole, sessionNotice],
+    [currentUser, users, isAuthenticated, initialized, bootstrapping, bootstrap, login, verifyTwoFactor, resendLoginCode, register, confirmProfile, resendProfileCode, setTwoFactor, confirmUserEmail, resendUserEmailCode, logout, refreshUsers, addUser, updateUser, deleteUser, setTheme, switchOrganization, isAdminUser, uiRole, impersonatedRole, setImpersonatedRole, sessionNotice],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
@@ -453,7 +541,13 @@ const authFallback: AuthState = {
   bootstrap: async () => {},
   login: async () => ({ success: false, error: 'Сервер недоступен' }),
   verifyTwoFactor: async () => ({ success: false, error: 'Сервер недоступен' }),
+  resendLoginCode: async () => ({ success: false, error: 'Сервер недоступен' }),
   register: async () => ({ success: false, error: 'Сервер недоступен' }),
+  confirmProfile: async () => ({ success: false, error: 'Сервер недоступен' }),
+  resendProfileCode: async () => ({ success: false, error: 'Сервер недоступен' }),
+  setTwoFactor: async () => ({ success: false, error: 'Сервер недоступен' }),
+  confirmUserEmail: async () => ({ success: false, error: 'Сервер недоступен' }),
+  resendUserEmailCode: async () => ({ success: false, error: 'Сервер недоступен' }),
   logout: () => {},
   refreshUsers: async () => {},
   addUser: async () => ({ success: false, error: 'Сервер недоступен' }),
