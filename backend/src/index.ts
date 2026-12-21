@@ -13,6 +13,7 @@ import { PrismaClient } from '@prisma/client';
 import { SignJWT, jwtVerify } from 'jose';
 import bcrypt from 'bcryptjs';
 import { z } from 'zod';
+import { sendEmail, verifyEmailHtml, twoFactorHtml, isSmtpConfigured, APP_BASE_URL } from './mailer.js';
 
 // ============================================================
 // Типы
@@ -926,6 +927,13 @@ const loginSchema = z.object({
   password: z.string(),
 });
 
+// Вход с 2FA: после успешной пары email+пароль выдаётся короткоживущий
+// challenge-токен (5 минут), по которому подтверждается код из письма.
+const TWO_FACTOR_SECRET = new TextEncoder().encode(
+  crypto.createHash('sha256').update(`${JWT_SECRET_RAW ?? 'dev_only_secret_do_not_use_in_production'}:2fa`).digest('hex'),
+);
+const VERIFY_NOTICE = 'Подтвердите адрес электронной почты: мы отправили письмо со ссылкой «Подтвердить e-mail» на ваш адрес. После подтверждения вы сможете войти в систему.';
+
 const registerSchema = z.object({
   email: z.string().email(),
   password: z.string().min(6),
@@ -1034,9 +1042,87 @@ function publicUser(u: any) {
     avatar: u.avatar ?? undefined,
     theme: u.theme ?? 'system',
     organizationId: u.organizationId ?? null,
+    // Подтверждён ли адрес e-mail (обязательно для входа всех пользователей)
+    emailVerified: !!u.emailVerifiedAt,
+    emailVerifiedAt: u.emailVerifiedAt ?? null,
+    // Добровольная двухфакторная аутентификация по e-mail
+    twoFactorEnabled: !!u.twoFactorEnabled,
     createdAt: u.createdAt,
     updatedAt: u.updatedAt,
   };
+}
+
+// ============================================================
+// Подтверждение e-mail и 2FA по почте
+// ============================================================
+// Токены/коды хранятся только в виде SHA-256 хеша. Для SMTP-режима ссылка
+// подтверждения — длинный случайный токен; код 2FA — 6 цифр (хеш с солью из
+// userId, чтобы перебор кодов по таблице был невозможен).
+function hashToken(userId: string, purpose: string, raw: string): string {
+  return crypto.createHash('sha256').update(`${userId}:${purpose}:${raw}`).digest('hex');
+}
+
+const EMAIL_VERIFY_TTL_MS = 24 * 60 * 60 * 1000;   // ссылка действует сутки
+const TWO_FACTOR_TTL_MS = 10 * 60 * 1000;          // код 2FA — 10 минут
+
+async function sendVerifyEmail(user: any) {
+  const raw = crypto.randomBytes(32).toString('hex');
+  await prisma.verificationToken.deleteMany({
+    where: { userId: user.id, purpose: 'email_verify', usedAt: null },
+  });
+  await prisma.verificationToken.create({
+    data: {
+      userId: user.id,
+      purpose: 'email_verify',
+      tokenHash: hashToken(user.id, 'email_verify', raw),
+      expiresAt: new Date(Date.now() + EMAIL_VERIFY_TTL_MS),
+    },
+  });
+  const base = APP_BASE_URL || '';
+  const link = `${base}/verify-email?token=${encodeURIComponent(raw)}`;
+  const mail = verifyEmailHtml(user.fullName, link);
+  try {
+    await sendEmail(user.email, mail.subject, mail.html, mail.text);
+  } catch (e) {
+    log.error('Не удалось отправить письмо подтверждения e-mail', e);
+  }
+  return link;
+}
+
+async function sendTwoFactorCode(user: any): Promise<boolean> {
+  const code = String(crypto.randomInt(100000, 1000000));
+  await prisma.verificationToken.deleteMany({
+    where: { userId: user.id, purpose: 'two_factor', usedAt: null },
+  });
+  await prisma.verificationToken.create({
+    data: {
+      userId: user.id,
+      purpose: 'two_factor',
+      tokenHash: hashToken(user.id, 'two_factor', code),
+      expiresAt: new Date(Date.now() + TWO_FACTOR_TTL_MS),
+    },
+  });
+  const mail = twoFactorHtml(user.fullName, code);
+  try {
+    await sendEmail(user.email, mail.subject, mail.html, mail.text);
+    return true;
+  } catch (e) {
+    log.error('Не удалось отправить код 2FA', e);
+    return false;
+  }
+}
+
+// Проверка одноразового токена: находит незакрытую запись по хешу, сверяет
+// срок, помечает использованной. Возвращает userId либо null.
+async function consumeToken(userIdHint: string | null, purpose: 'email_verify' | 'two_factor', raw: string): Promise<string | null> {
+  const tokenHash = hashToken(userIdHint ?? '', purpose, raw);
+  const row = await prisma.verificationToken.findFirst({
+    where: { purpose, tokenHash, usedAt: null, expiresAt: { gt: new Date() }, ...(userIdHint ? { userId: userIdHint } : {}) },
+    orderBy: { createdAt: 'desc' },
+  });
+  if (!row) return null;
+  await prisma.verificationToken.updateMany({ where: { id: row.id, usedAt: null }, data: { usedAt: new Date() } });
+  return row.userId;
 }
 
 async function issueToken(user: any) {
@@ -1086,6 +1172,41 @@ app.post('/api/auth/login', async (c) => {
     return c.json({ error: 'Неверный email или пароль' }, 401);
   }
 
+  // Подтверждение e-mail обязательно для ВСЕХ пользователей (включая первого
+  // администратора): без него вход не выпускается, письмо отправляется
+  // повторно (не чаще, чем указано в ответе).
+  if (!user.emailVerifiedAt) {
+    const recent = await prisma.verificationToken.findFirst({
+      where: { userId: user.id, purpose: 'email_verify', usedAt: null },
+      orderBy: { createdAt: 'desc' },
+      select: { createdAt: true },
+    });
+    // Если свежее письмо ещё живо — не спамим повторной отправкой
+    if (!recent || Date.now() - recent.createdAt.getTime() > 60_000) {
+      await sendVerifyEmail(user);
+    }
+    return c.json({ error: VERIFY_NOTICE, code: 'EMAIL_NOT_VERIFIED' }, 403);
+  }
+
+  // Опциональная двухфакторная аутентификация по e-mail: вместо токена
+  // возвращаем challenge, клиент запросит код (POST /auth/verify-2fa).
+  if (user.twoFactorEnabled) {
+    const sent = await sendTwoFactorCode(user);
+    const challenge = await new SignJWT({ userId: user.id, kind: '2fa' })
+      .setProtectedHeader({ alg: 'HS256' })
+      .setIssuedAt()
+      .setExpirationTime('5m')
+      .sign(TWO_FACTOR_SECRET);
+    return c.json({
+      requires2fa: true,
+      challenge,
+      smtpConfigured: isSmtpConfigured(),
+      error: sent
+        ? `Мы отправили шестизначный код входа на ${user.email}.`
+        : 'Не удалось отправить код на почту. Повторите попытку позже или обратитесь к администратору.',
+    }, sent ? 200 : 502);
+  }
+
   const token = await issueToken(user);
 
   await writeAudit(
@@ -1101,6 +1222,96 @@ app.post('/api/auth/login', async (c) => {
   // При входе возвращаем и список организаций пользователя (актуальная —
   // organizationId, та, где он был в последней сессии).
   return c.json({ token, user: await withUserOrgs(user) });
+});
+
+// POST /api/auth/verify-2fa — второй шаг входа при включённой 2FA по e-mail.
+// Принимает challenge из ответа /auth/login + 6-значный код из письма.
+app.post('/api/auth/verify-2fa', async (c) => {
+  const parsed = z.object({ challenge: z.string().min(10), code: z.string().regex(/^\d{6}$/) }).safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: 'Некорректные данные' }, 400);
+
+  let userId: string;
+  try {
+    const { payload } = await jwtVerify(parsed.data.challenge, TWO_FACTOR_SECRET);
+    if ((payload as any).kind !== '2fa') throw new Error('bad kind');
+    userId = (payload as any).userId;
+  } catch {
+    return c.json({ error: 'Сеанс входа истёк. Начните вход заново.' }, 401);
+  }
+
+  const user = await prisma.user.findUnique({ where: { id: userId } });
+  if (!user || !user.isActive || !user.twoFactorEnabled) {
+    return c.json({ error: 'Пользователь не найден или 2FA отключена' }, 401);
+  }
+  const matched = await consumeToken(userId, 'two_factor', parsed.data.code);
+  if (!matched) {
+    return c.json({ error: 'Неверный или просроченный код. Запросите новый.' }, 401);
+  }
+
+  const token = await issueToken(user);
+  await writeAudit(
+    { userId: user.id, fullName: user.fullName },
+    'login',
+    'user',
+    user.id,
+    user.fullName,
+    'Вход в систему (подтверждено кодом 2FA по e-mail)',
+    c.req.header('x-forwarded-for') || c.req.header('x-real-ip'),
+  );
+  return c.json({ token, user: await withUserOrgs(user) });
+});
+
+// POST /api/auth/resend-code — повторно отправить письмо подтверждения
+// (по email) либо код 2FA (нужен свежий challenge из шага входа).
+app.post('/api/auth/resend-code', async (c) => {
+  const body = await c.req.json().catch(() => null);
+  const parsed = z.object({ email: z.string().email().optional(), challenge: z.string().optional() }).safeParse(body);
+  if (!parsed.success) return c.json({ error: 'Некорректные данные' }, 400);
+
+  if (parsed.data.challenge) {
+    let userId: string;
+    try {
+      const { payload } = await jwtVerify(parsed.data.challenge, TWO_FACTOR_SECRET);
+      if ((payload as any).kind !== '2fa') throw new Error('bad kind');
+      userId = (payload as any).userId;
+    } catch {
+      return c.json({ error: 'Сеанс входа истёк. Начните вход заново.' }, 401);
+    }
+    const user = await prisma.user.findUnique({ where: { id: userId } });
+    if (!user || !user.twoFactorEnabled) return c.json({ error: 'Пользователь не найден' }, 404);
+    const sent = await sendTwoFactorCode(user);
+    return c.json(sent ? { ok: true } : { error: 'Не удалось отправить код' }, sent ? 200 : 502);
+  }
+
+  const email = parsed.data.email;
+  if (!email) return c.json({ error: 'Укажите email' }, 400);
+  const user = await prisma.user.findUnique({ where: { email } });
+  // Не раскрываем существование аккаунта; для уже подтверждённых — тихий ok
+  if (user && user.isActive && !user.emailVerifiedAt) {
+    await sendVerifyEmail(user);
+  }
+  return c.json({ ok: true });
+});
+
+// POST /api/auth/verify-email — подтверждение по токену из письма.
+// Вызывается со страницы /verify-email (без JWT — ссылка открывается из почты).
+app.post('/api/auth/verify-email', async (c) => {
+  const parsed = z.object({ token: z.string().min(16) }).safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: 'Некорректная ссылка' }, 400);
+  const userId = await consumeToken(null, 'email_verify', parsed.data.token);
+  if (!userId) {
+    return c.json({ error: 'Ссылка недействительна или просрочена. Запросите новое письмо.' }, 400);
+  }
+  await prisma.user.updateMany({ where: { id: userId }, data: { emailVerifiedAt: new Date() } });
+  await prisma.verificationToken.deleteMany({ where: { userId, purpose: 'email_verify' } });
+  const user = await prisma.user.findUnique({ where: { id: userId } });
+  if (user) {
+    await writeAudit(
+      { userId: user.id, fullName: user.fullName },
+      'update', 'user', user.id, user.fullName, 'Подтверждён адрес электронной почты',
+    );
+  }
+  return c.json({ ok: true, message: 'Адрес электронной почты подтверждён. Теперь вы можете войти в систему.' });
 });
 
 // Регистрация: учётная запись создаётся сразу АКТИВНОЙ, без заявок и
@@ -1132,6 +1343,11 @@ app.post('/api/auth/register', async (c) => {
     data: { email, password: passwordHash, fullName, role, isActive: true },
   });
 
+  // Подтверждение e-mail обязательно для всех, включая первого администратора:
+  // письмо со ссылкой уходит сразу после регистрации; вход до подтверждения
+  // блокируется на /auth/login.
+  await sendVerifyEmail(user);
+
   await createHistoryEntry('user', user.id, fullName);
   await writeAudit(
     { userId: user.id, fullName },
@@ -1142,11 +1358,9 @@ app.post('/api/auth/register', async (c) => {
     'Зарегистрирован новый пользователь',
   );
 
-  const token = await issueToken(user);
-
   return c.json({
-    token,
-    user: await withUserOrgs(user),
+    needsVerification: true,
+    message: `Мы отправили письмо со ссылкой подтверждения на ${email}. Подтвердите адрес, чтобы войти в систему.`,
   });
 });
 
@@ -1218,6 +1432,41 @@ app.post('/api/auth/switch-organization', authMiddleware, requireRole(ORG_SWITCH
   await writeAudit(me, 'update', 'user', user.id, user.fullName, `Переключение на организацию «${target.name}»`, c.req.header('x-forwarded-for'));
 
   return c.json({ token, user: { ...publicUser(user), accessibleOrganizations } });
+});
+
+// Включение/отключение двухфакторной аутентификации по e-mail (добровольно,
+// только для себя). Для включения адрес e-mail должен быть подтверждён.
+app.patch('/api/auth/me/2fa', authMiddleware, async (c) => {
+  const me = c.get('user');
+  const parsed = z.object({ enabled: z.boolean() }).safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: 'Некорректные данные' }, 400);
+
+  const user = await prisma.user.findUnique({ where: { id: me.userId } });
+  if (!user) return c.json({ error: 'Пользователь не найден' }, 404);
+  if (parsed.data.enabled && !user.emailVerifiedAt) {
+    return c.json({ error: 'Сначала подтвердите адрес электронной почты — код 2FA отправляется на него.' }, 400);
+  }
+  if (parsed.data.enabled === user.twoFactorEnabled) {
+    return c.json({ ok: true, twoFactorEnabled: user.twoFactorEnabled });
+  }
+  await prisma.user.update({ where: { id: user.id }, data: { twoFactorEnabled: parsed.data.enabled } });
+  await writeAudit(
+    { userId: user.id, fullName: user.fullName },
+    'update', 'user', user.id, user.fullName,
+    parsed.data.enabled ? 'Включена двухфакторная аутентификация по e-mail' : 'Отключена двухфакторная аутентификация по e-mail',
+    c.req.header('x-forwarded-for'),
+  );
+  return c.json({ ok: true, twoFactorEnabled: parsed.data.enabled });
+});
+
+// Повторная отправка письма подтверждения для себя (например, ссылка устарела).
+app.post('/api/auth/me/resend-verification', authMiddleware, async (c) => {
+  const me = c.get('user');
+  const user = await prisma.user.findUnique({ where: { id: me.userId } });
+  if (!user) return c.json({ error: 'Пользователь не найден' }, 404);
+  if (user.emailVerifiedAt) return c.json({ ok: true, alreadyVerified: true });
+  await sendVerifyEmail(user);
+  return c.json({ ok: true });
 });
 
 // Сохранение выбора темы оформления в БД (light | dark | system)

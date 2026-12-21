@@ -30,6 +30,12 @@ model User {
   // организацию — все ранее выданные JWT становятся недействительными
   // (принудительный разлогин), и при следующем входе он попадёт в новую организацию.
   tokenVersion   Int      @default(0) @map("token_version")
+  // Подтверждение адреса электронной почты (кнопка в письме). Обязательна для
+  // всех пользователей, включая первого администратора.
+  emailVerifiedAt DateTime? @map("email_verified_at")
+  // Двухфакторная аутентификация по e-mail (одноразовый код при входе) —
+  // включается пользователем добровольно в профиле.
+  twoFactorEnabled Boolean  @default(false) @map("two_factor_enabled")
   createdAt      DateTime @default(now()) @map("created_at")
   updatedAt      DateTime @updatedAt @map("updated_at")
 
@@ -39,6 +45,7 @@ model User {
   updatedByUser     User?              @relation("UserUpdater", fields: [updatedById], references: [id])
   updatedById       String?            @map("updated_by")
   updatedUsers      User[]             @relation("UserUpdater")
+  verificationTokens VerificationToken[]
   employees         Employee[]         @relation("EmployeeUpdater")
   employeeProfile   Employee?          @relation("EmployeeUser")
   departments       Department[]       @relation("DepartmentUpdater")
@@ -670,6 +677,31 @@ model Organization {
 
   @@index([inn])
   @@map("organizations")
+}
+
+// ============================================================
+// Одноразовые токены: подтверждение e-mail и коды 2FA
+// ============================================================
+enum VerificationPurpose {
+  email_verify   // ссылка-кнопка «Подтвердить e-mail» в письме
+  two_factor     // одноразовый код входа, отправленный на e-mail
+}
+
+model VerificationToken {
+  id        String              @id @default(uuid())
+  userId    String              @map("user_id")
+  purpose   VerificationPurpose
+  // Хранится только SHA-256 хеш токена/кода — утечка таблицы не даёт использовать токены
+  tokenHash String              @map("token_hash")
+  expiresAt DateTime            @map("expires_at")
+  usedAt    DateTime?           @map("used_at")
+  createdAt DateTime            @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, purpose])
+  @@index([tokenHash])
+  @@map("verification_tokens")
 }
 
 // ============================================================

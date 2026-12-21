@@ -24,8 +24,9 @@ interface AuthState {
   bootstrapping: boolean;
 
   bootstrap: () => Promise<void>;
-  login: (email: string, password: string) => Promise<{ success: boolean; error?: string }>;
-  register: (email: string, password: string, fullName: string) => Promise<{ success: boolean; error?: string }>;
+  login: (email: string, password: string) => Promise<{ success: boolean; error?: string; needsVerification?: boolean; requires2fa?: boolean; challenge?: string }>;
+  verifyTwoFactor: (challenge: string, code: string) => Promise<{ success: boolean; error?: string }>;
+  register: (email: string, password: string, fullName: string) => Promise<{ success: boolean; error?: string; needsVerification?: boolean; message?: string }>;
   logout: () => void;
   refreshUsers: () => Promise<void>;
   addUser: (data: { email: string; password: string; fullName: string; role: UserRole; isActive?: boolean; organizationId?: string | null }) => Promise<{ success: boolean; error?: string }>;

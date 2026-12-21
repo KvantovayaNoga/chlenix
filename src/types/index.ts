@@ -38,6 +38,11 @@ export interface User {
   createdAt: string;
   updatedAt: string;
   isActive: boolean;
+  // Подтверждён ли e-mail (обязательно для входа). Проставляется бэкендом.
+  emailVerified?: boolean;
+  emailVerifiedAt?: string | null;
+  // Добровольная двухфакторная аутентификация по e-mail
+  twoFactorEnabled?: boolean;
   organizationId?: string | null; // Активная организация пользователя (последняя сессия)
   organizationName?: string | null; // Название актуальной организации
   organizations?: UserOrganizationRef[]; // Все организации, в которых состоит пользователь

@@ -1,0 +1,198 @@
+// ============================================================
+// Отправка почты (SMTP) — подтверждение e-mail и коды 2FA.
+// Реализация без внешних зависимостей: STARTTLS/SSL SMTP-клиент на
+// node:net / node:tls + node:crypto. Конфигурация через переменные
+// окружения (см. .env.example). Если SMTP не настроен, письма не
+// отправляются, но функциональность деградирует предсказуемо:
+// ссылка подтверждения печатается в лог сервера (dev-режим), а вход
+// с 2FA остаётся доступным по резервному способу — администратор может
+// отключить 2FA пользователю в админ-панели.
+// ============================================================
+import * as net from 'node:net';
+import * as tls from 'node:tls';
+import { createConnection } from 'node:net';
+
+const SMTP_HOST = process.env.SMTP_HOST || '';
+const SMTP_PORT = Number(process.env.SMTP_PORT || 587);
+// secure: true — сразу TLS (обычно порт 465); false — STARTTLS на 587/25
+const SMTP_SECURE = /^(1|true|yes)$/i.test(process.env.SMTP_SECURE || (SMTP_PORT === 465 ? 'true' : 'false'));
+const SMTP_USER = process.env.SMTP_USER || '';
+const SMTP_PASS = process.env.SMTP_PASS || '';
+export const MAIL_FROM = process.env.MAIL_FROM || SMTP_USER || 'noreply@localhost';
+// Базовый URL фронтенда для кнопки подтверждения в письме
+export const APP_BASE_URL = (process.env.APP_BASE_URL || '').replace(/\/+$/, '');
+
+export function isSmtpConfigured(): boolean {
+  return !!SMTP_HOST;
+}
+
+function escapeHtml(s: string): string {
+  return String(s).replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch] as string));
+}
+
+function readStream(stream: NodeJS.ReadableStream, onLine: (line: string) => void): () => void {
+  let buf = '';
+  const onData = (chunk: Buffer | string) => {
+    buf += chunk.toString('latin1');
+    let idx: number;
+    while ((idx = buf.indexOf('\r\n')) >= 0) {
+      const line = buf.slice(0, idx);
+      buf = buf.slice(idx + 2);
+      onLine(line);
+    }
+  };
+  stream.on('data', onData);
+  return () => stream.off('data', onData);
+}
+
+// Минимальный синхронно-стилевой SMTP клиент: команда -> ожидание кода expected
+async function smtpSession(
+  socket: net.Socket | tls.TLSSocket,
+  steps: Array<{ cmd?: string; expect: number | number[] }>,
+): Promise<string[]> {
+  const replies: string[] = [];
+  const expected = (e: number | number[]) => (Array.isArray(e) ? e : [e]);
+  for (const step of steps) {
+    if (step.cmd !== undefined && step.cmd !== '') {
+      await new Promise<void>((resolve, reject) => {
+        socket.write(step.cmd! + '\r\n', (err) => (err ? reject(err) : resolve()));
+      });
+    }
+    const reply = await new Promise<string>((resolve, reject) => {
+      const timer = setTimeout(() => { cleanup(); reject(new Error('SMTP timeout')); }, 20_000);
+      const cleanup = () => { clearTimeout(timer); off(); };
+      const off = readStream(socket, (line) => {
+        // Многострочный ответ: "250-..." продолжается, "250 ..." завершает
+        const code = Number(line.slice(0, 3));
+        const last = line.length < 4 || line[3] !== '-';
+        if (!Number.isFinite(code)) return;
+        replies.push(line);
+        if (last && expected(step.expect).includes(code)) {
+          cleanup();
+          resolve(replies.join('\n'));
+        } else if (last && !expected(step.expect).includes(code)) {
+          cleanup();
+          reject(new Error(`SMTP error: ${line}`));
+        }
+      });
+      socket.once('error', (e) => { cleanup(); reject(e); });
+      socket.once('close', () => { cleanup(); reject(new Error('SMTP connection closed')); });
+    });
+    void reply;
+  }
+  return replies;
+}
+
+export async function sendEmail(to: string, subject: string, html: string, text?: string): Promise<void> {
+  if (!isSmtpConfigured()) {
+    log_skip(to, subject, text ?? html);
+    return;
+  }
+
+  const boundary = '----=_Chlenix_' + Math.random().toString(36).slice(2);
+  const headers = [
+    `Date: ${new Date().toUTCString()}`,
+    `From: ${MAIL_FROM}`,
+    `To: ${to}`,
+    `Subject: ${subject.replace(/\r?\n/g, ' ')}`,
+    'MIME-Version: 1.0',
+    `Content-Type: multipart/alternative; boundary="${boundary}"`,
+  ].join('\r\n');
+  const body = [
+    `--${boundary}`,
+    'Content-Type: text/plain; charset=UTF-8',
+    '',
+    text ?? html.replace(/<[^>]+>/g, ' '),
+    `--${boundary}`,
+    'Content-Type: text/html; charset=UTF-8',
+    '',
+    html,
+    `--${boundary}--`,
+  ].join('\r\n');
+  const message = headers + '\r\n\r\n' + body;
+
+  let socket: net.Socket | tls.TLSSocket = SMTP_SECURE
+    ? tls.connect({ host: SMTP_HOST, port: SMTP_PORT, servername: SMTP_HOST })
+    : createConnection({ host: SMTP_HOST, port: SMTP_PORT });
+
+  await new Promise<void>((resolve, reject) => {
+    const fail = (e: unknown) => { try { socket.destroy(); } catch {} reject(e instanceof Error ? e : new Error(String(e))); };
+    socket.once(SMTP_SECURE ? 'secureConnect' : 'connect', async () => {
+      try {
+        const domain = 'chlenix';
+        // 1) приветствие сервера
+        await smtpSession(socket, [{ expect: 220 }]);
+        // 2) EHLO
+        await smtpSession(socket, [{ cmd: `EHLO ${domain}`, expect: 250 }]);
+        // 3) STARTTLS для незашифрованного соединения, если сервер поддерживает
+        if (!SMTP_SECURE) {
+          const hello = await smtpSession(socket, [{ cmd: 'STARTTLS', expect: 220 }]);
+          void hello;
+          socket = await new Promise<tls.TLSSocket>((res, rej) => {
+            const ts = tls.connect({ socket, servername: SMTP_HOST }, () => res(ts));
+            ts.once('error', rej);
+          });
+          await smtpSession(socket, [{ cmd: `EHLO ${domain}`, expect: 250 }]);
+        }
+        // 4) AUTH LOGIN (если заданы учётные данные)
+        if (SMTP_USER && SMTP_PASS) {
+          await smtpSession(socket, [{ cmd: 'AUTH LOGIN', expect: 334 }]);
+          await smtpSession(socket, [{ cmd: Buffer.from(SMTP_USER, 'utf8').toString('base64'), expect: 334 }]);
+          await smtpSession(socket, [{ cmd: Buffer.from(SMTP_PASS, 'utf8').toString('base64'), expect: 235 }]);
+        }
+        // 5) конверт + данные + завершение
+        await smtpSession(socket, [{ cmd: `MAIL FROM:<${MAIL_FROM}>`, expect: 250 }]);
+        await smtpSession(socket, [{ cmd: `RCPT TO:<${to}>`, expect: 250 }]);
+        await smtpSession(socket, [{ cmd: 'DATA', expect: 354 }]);
+        // Точка в одиночной строке экранируется (dot-stuffing)
+        await smtpSession(socket, [{ cmd: message.replace(/^\./gm, '..') + '\r\n.', expect: 250 }]);
+        await smtpSession(socket, [{ cmd: 'QUIT', expect: 221 }]).catch(() => undefined);
+        try { socket.end(); } catch {}
+        resolve();
+      } catch (e) {
+        try { socket.destroy(); } catch {}
+        fail(e);
+      }
+    });
+    socket.once('error', fail);
+    socket.setTimeout(25_000, () => fail(new Error('SMTP connect timeout')));
+  });
+}
+
+// Письмо-шаблон с кнопкой подтверждения
+export function verifyEmailHtml(fullName: string, link: string): { subject: string; html: string; text: string } {
+  const subject = 'Подтвердите адрес электронной почты — Chlenix';
+  const safeName = escapeHtml(fullName);
+  const safeLink = escapeHtml(link);
+  const html = `<!doctype html><html><body style="font-family:Arial,Helvetica,sans-serif;background:#f1f5f9;padding:24px">
+<div style="max-width:520px;margin:0 auto;background:#fff;border-radius:12px;padding:32px;border:1px solid #e2e8f0">
+<h2 style="margin:0 0 16px;color:#0f172a">Chlenix — подтверждение e-mail</h2>
+<p style="color:#334155">Здравствуйте, ${safeName}!</p>
+<p style="color:#334155">Чтобы активировать возможность входа в систему, подтвердите адрес электронной почты. Ссылка действует 24 часа.</p>
+<p style="margin:28px 0"><a href="${safeLink}" style="background:#4f46e5;color:#fff;text-decoration:none;padding:12px 28px;border-radius:8px;font-weight:bold;display:inline-block">Подтвердить e-mail</a></p>
+<p style="color:#64748b;font-size:12px">Если вы не регистрировались в Chlenix — просто проигнорируйте это письмо.</p>
+<p style="color:#94a3b8;font-size:11px;word-break:break-all">Ссылка: ${safeLink}</p>
+</div></body></html>`;
+  const text = `Здравствуйте, ${fullName}!\n\nПодтвердите адрес электронной почты для входа в Chlenix. Ссылка действует 24 часа:\n\n${link}\n\nЕсли вы не регистрировались — проигнорируйте это письмо.`;
+  return { subject, html, text };
+}
+
+export function twoFactorHtml(fullName: string, code: string): { subject: string; html: string; text: string } {
+  const subject = `Код подтверждения входа — ${code}`;
+  const safeName = escapeHtml(fullName);
+  const html = `<!doctype html><html><body style="font-family:Arial,Helvetica,sans-serif;background:#f1f5f9;padding:24px">
+<div style="max-width:520px;margin:0 auto;background:#fff;border-radius:12px;padding:32px;border:1px solid #e2e8f0">
+<h2 style="margin:0 0 16px;color:#0f172a">Chlenix — код двухфакторной аутентификации</h2>
+<p style="color:#334155">Здравствуйте, ${safeName}!</p>
+<p style="font-size:32px;letter-spacing:8px;font-weight:bold;color:#4f46e5;text-align:center;margin:24px 0">${escapeHtml(code)}</p>
+<p style="color:#64748b;font-size:13px">Код действует 10 минут. Никому его не сообщайте. Если вы не пытались войти в систему — немедленно смените пароль.</p>
+</div></body></html>`;
+  const text = `Здравствуйте, ${fullName}!\n\nВаш код входа в Chlenix: ${code}\nКод действует 10 минут. Если вы не пытались войти — немедленно смените пароль.`;
+  return { subject, html, text };
+}
+
+function log_skip(to: string, subject: string, content: string) {
+  // SMTP не настроен: пишем в лог, чтобы разработчик/админ мог вручную
+  // передать пользователю ссылку или код.
+  console.log(`[mailer] SMTP не настроен (SMTP_HOST пуст). Письмо «${subject}» для ${to} НЕ отправлено. Содержимое:\n${content.slice(0, 500)}`);
+}
