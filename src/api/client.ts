@@ -19,10 +19,13 @@ export function setToken(token: string | null) {
 
 export class ApiError extends Error {
   status: number;
-  constructor(message: string, status: number) {
+  /** Машина-читаемый код ошибки из тела ответа (например EMAIL_NOT_VERIFIED) */
+  code?: string;
+  constructor(message: string, status: number, code?: string) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -94,7 +97,7 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
       setToken(null);
       window.dispatchEvent(new CustomEvent('chlenix:unauthorized', { detail: data?.error }));
     }
-    throw new ApiError(data?.error || `Ошибка запроса (${response.status})`, response.status);
+    throw new ApiError(data?.error || `Ошибка запроса (${response.status})`, response.status, data?.code);
   }
 
   return data as T;

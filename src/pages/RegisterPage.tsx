@@ -71,9 +71,69 @@ export function RegisterPage() {
       setError(result.error || 'Ошибка регистрации');
       return;
     }
-    // Регистрация сразу выполняет вход в систему.
-    navigate('/dashboard');
+    // Подтверждение e-mail обязательно: показываем экран-инструкцию.
+    // Если SMTP не настроен, бэкенд всё равно выдал сессию — кнопка уводит
+    // в приложение (админ настраивает почту и подтверждает адрес из профиля).
+    setRegistered({ message: result.message ?? '' });
   };
+
+  // Экран «проверьте почту» после успешной регистрации
+  if (registered) {
+    return (
+      <div className="min-h-screen bg-gradient-to-br from-slate-100 via-indigo-50 to-slate-100 dark:from-slate-900 dark:via-indigo-950 dark:to-slate-900 flex items-center justify-center p-4">
+        <div className="w-full max-w-md">
+          <div className="text-center mb-8">
+            <div className="inline-flex items-center justify-center w-16 h-16 bg-indigo-500 rounded-2xl mb-4 shadow-xl shadow-indigo-500/30">
+              <ShieldCheck className="w-8 h-8 text-white" />
+            </div>
+            <h1 className="text-2xl font-bold text-slate-900 dark:text-white">Учётная запись создана</h1>
+          </div>
+          <div className="bg-white dark:bg-gray-800 rounded-2xl shadow-2xl p-8 border border-gray-200 dark:border-gray-700">
+            <p className="text-sm text-gray-700 dark:text-gray-300 leading-relaxed whitespace-pre-line">{registered.message}</p>
+            <div className="mt-6 flex flex-col gap-3">
+              {isAuthenticated ? (
+                <button
+                  onClick={() => navigate('/dashboard')}
+                  className="w-full bg-indigo-600 text-white py-3 rounded-xl font-medium hover:bg-indigo-700 transition-all flex items-center justify-center gap-2"
+                >
+                  Перейти в систему <ArrowRight className="w-4 h-4" />
+                </button>
+              ) : (
+                <button
+                  onClick={() => navigate('/login')}
+                  className="w-full bg-indigo-600 text-white py-3 rounded-xl font-medium hover:bg-indigo-700 transition-all flex items-center justify-center gap-2"
+                >
+                  Перейти ко входу <ArrowRight className="w-4 h-4" />
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={resending}
+                onClick={async () => {
+                  setResending(true);
+                  try {
+                    await api.post('/auth/resend-verification', { email: formData.email });
+                    setRegistered((r: { message: string } | null) => ({
+                      message: `Письмо отправлено повторно на ${formData.email}. Проверьте почту (и папку «Спам»).`,
+                    }));
+                  } catch {
+                    setRegistered((r: { message: string } | null) => ({
+                      message: 'Не удалось отправить письмо. Повторите позже или обратитесь к администратору.',
+                    }));
+                  } finally {
+                    setResending(false);
+                  }
+                }}
+                className="w-full py-2.5 rounded-xl text-sm text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-900/30 transition-colors disabled:opacity-60"
+              >
+                {resending ? 'Отправка…' : 'Не пришло письмо? Отправить ещё раз'}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   const handleChange = (field: string, value: string) => {
     setFormData((prev) => ({ ...prev, [field]: value }));

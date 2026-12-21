@@ -700,6 +700,7 @@ model Organization {
 enum VerificationPurpose {
   email_verify   // ссылка-кнопка «Подтвердить e-mail» в письме
   two_factor     // одноразовый код входа, отправленный на e-mail
+  confirm_email  // подтверждение СМЕНЫ адреса e-mail (новая почта становится активной только после подтверждения)
 }
 
 model VerificationToken {

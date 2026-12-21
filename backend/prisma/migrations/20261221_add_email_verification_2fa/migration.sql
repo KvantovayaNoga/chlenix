@@ -36,3 +36,8 @@ EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
 CREATE INDEX IF NOT EXISTS "verification_tokens_user_id_purpose_idx" ON "verification_tokens"("user_id", "purpose");
 CREATE INDEX IF NOT EXISTS "verification_tokens_token_hash_idx" ON "verification_tokens"("token_hash");
+
+-- 2026-12-21: подтверждение СМЕНЫ адреса e-mail (третий purpose)
+DO $$ BEGIN
+  ALTER TYPE "VerificationPurpose" ADD VALUE IF NOT EXISTS 'confirm_email';
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;

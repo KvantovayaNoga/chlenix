@@ -39,6 +39,7 @@ const prisma = new PrismaClient();
 // Структурированное операционное логирование
 const log = {
   info: (msg: string) => console.info(`[${new Date().toISOString()}] INFO  ${msg}`),
+  warn: (msg: string, err?: unknown) => console.warn(`[${new Date().toISOString()}] WARN  ${msg}`, err ?? ''),
   error: (msg: string, err?: unknown) => console.error(`[${new Date().toISOString()}] ERROR ${msg}`, err ?? ''),
 };
 
@@ -1182,10 +1183,36 @@ app.post('/api/auth/login', async (c) => {
       select: { createdAt: true },
     });
     // Если свежее письмо ещё живо — не спамим повторной отправкой
+    let sentOk = false;
     if (!recent || Date.now() - recent.createdAt.getTime() > 60_000) {
-      await sendVerifyEmail(user);
+      try {
+        await sendVerifyEmail(user);
+        sentOk = isSmtpConfigured();
+      } catch (e) {
+        log.error('Вход: не удалось отправить письмо подтверждения', e);
+      }
+    } else {
+      sentOk = isSmtpConfigured();
     }
-    return c.json({ error: VERIFY_NOTICE, code: 'EMAIL_NOT_VERIFIED' }, 403);
+    // Исключение для bootstrap-сценария: если SMTP вообще НЕ настроен (или
+    // отправка упала), первый пользователь системы всё равно допускается —
+    // иначе установка «на чистом сервере» запирается навсегда (письмо физически
+    // некуда отправить). Остальные пользователи ждут настройки почты.
+    if (!sentOk && user.role === 'admin') {
+      const adminsCount = await prisma.user.count({ where: { role: 'admin', isActive: true } });
+      if (adminsCount <= 1) {
+        const token = await issueToken(user);
+        return c.json({
+          token,
+          user: await withUserOrgs(user),
+          emailUnverifiedNotice: 'Внимание: адрес e-mail не подтверждён (SMTP не настроен). Настройте почту в разделе «Администрирование» и подтвердите адрес.',
+        });
+      }
+    }
+    const hint = sentOk
+      ? VERIFY_NOTICE
+      : 'Подтвердите адрес электронной почты. Письмо не удалось отправить (проверьте настройки SMTP в админ-панели); ссылка также записана в лог сервера.';
+    return c.json({ error: hint, code: 'EMAIL_NOT_VERIFIED' }, 403);
   }
 
   // Опциональная двухфакторная аутентификация по e-mail: вместо токена
@@ -1346,7 +1373,17 @@ app.post('/api/auth/register', async (c) => {
   // Подтверждение e-mail обязательно для всех, включая первого администратора:
   // письмо со ссылкой уходит сразу после регистрации; вход до подтверждения
   // блокируется на /auth/login.
-  await sendVerifyEmail(user);
+  // Если SMTP не настроен или отправка упала — регистрация НЕ должна
+  // запирать систему: письмо будет отправлено повторно при первом входе,
+  // а ссылка/код доступны в логах сервера (log_skip). Возвращаем токен
+  // сессии, чтобы пользователь мог попасть в админ-панель и настроить почту.
+  let mailSent = false;
+  try {
+    await sendVerifyEmail(user);
+    mailSent = isSmtpConfigured();
+  } catch (e) {
+    log.error('Регистрация: письмо подтверждения не отправлено', e);
+  }
 
   await createHistoryEntry('user', user.id, fullName);
   await writeAudit(
@@ -1357,6 +1394,16 @@ app.post('/api/auth/register', async (c) => {
     fullName,
     'Зарегистрирован новый пользователь',
   );
+
+  if (!mailSent) {
+    const token = await issueToken(user);
+    return c.json({
+      token,
+      user: await withUserOrgs(user),
+      needsVerification: true,
+      message: `Аккаунт создан. Письмо подтверждения на ${email} отправить не удалось (SMTP не настроен или недоступно соединение с почтовым сервером): ссылка также записана в лог сервера, а повторное письмо уйдёт при следующем входе. Вы вошли без подтверждения — настройте SMTP в разделе «Администрирование», пока это возможно.`,
+    });
+  }
 
   return c.json({
     needsVerification: true,
@@ -1739,11 +1786,15 @@ app.put('/api/users/:id', authMiddleware, async (c) => {
   let orgChangedByPatch = false; // перенос между организациями → разлогин всех сессий
   if (typeof body.fullName === 'string' && body.fullName.trim().length >= 2) updateData.fullName = body.fullName.trim();
   if (typeof body.email === 'string' && z.string().email().safeParse(body.email).success) {
-    if (body.email !== target.email) {
-      const clash = await prisma.user.findUnique({ where: { email: body.email } });
+    const newEmail = body.email.trim().toLowerCase();
+    if (newEmail !== target.email) {
+      const clash = await prisma.user.findUnique({ where: { email: newEmail } });
       if (clash) return c.json({ error: 'Email уже занят' }, 400);
+      // СМЕНА АДРЕСА E-MAIL требует подтверждения на новый адрес: письмо со
+      // ссылкой уходит сразу, вход разблокируется только после подтверждения.
+      updateData.email = newEmail;
+      updateData.emailVerifiedAt = null;
     }
-    updateData.email = body.email;
   }
   if (typeof body.avatar === 'string' || body.avatar === null) {
     // data-URL аватара хранится в TEXT-поле. Ограничение ~1.5 МБ base64
@@ -1840,6 +1891,13 @@ app.put('/api/users/:id', authMiddleware, async (c) => {
   if ('avatar' in updateData || 'email' in updateData) {
     const linked = await prisma.employee.findFirst({ where: { OR: [{ userId: id }, (updateData.email ? { email: updateData.email as string } : { id: '__none__' })] } });
     if (linked) await syncEmployeeUserLink(linked.id);
+  }
+
+  // Смена адреса e-mail: письмо со ссылкой подтверждения уходит на НОВЫЙ адрес,
+  // вход будет заблокирован (EMAIL_NOT_VERIFIED), пока пользователь не перейдёт
+  // по ссылке. Текущая сессия сохраняется, чтобы не терять несохранённые данные.
+  if (updateData.email) {
+    try { await sendVerifyEmail(user); } catch (e) { log.error('Не удалось отправить письмо подтверждения нового e-mail', e); }
   }
 
   return c.json(publicUser(user));

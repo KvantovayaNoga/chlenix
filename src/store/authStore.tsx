@@ -253,16 +253,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         '/auth/register',
         { email, password, fullName },
       );
-      // Подтверждение e-mail обязательно: аккаунт создан, но токен не выдаётся,
-      // пока адрес не подтверждён ссылкой из письма.
-      if (res.needsVerification || !res.token || !res.user) {
-        return { success: true, needsVerification: true, message: res.message ?? 'Аккаунт создан. Проверьте почту и подтвердите адрес e-mail, затем войдите.' };
+      // Подтверждение e-mail обязательно: обычно токен не выдаётся, пока адрес
+      // не подтверждён ссылкой из письма. ИСКЛЮЧЕНИЕ (анти-blocker): если SMTP
+      // не настроен/письмо не ушло, бэкенд возвращает токен — пускаем в систему,
+      // чтобы админ мог настроить почту и подтвердить адрес из профиля.
+      if (res.token && res.user) {
+        setToken(res.token);
+        syncThemeFromProfile(res.user.theme);
+        setCurrentUser(res.user);
+        setInitialized(true);
+        return { success: true, needsVerification: true, message: res.message };
       }
-      setToken(res.token);
-      syncThemeFromProfile(res.user.theme);
-      setCurrentUser(res.user);
-      setInitialized(true);
-      return { success: true };
+      return { success: true, needsVerification: true, message: res.message ?? 'Аккаунт создан. Проверьте почту и подтвердите адрес e-mail, затем войдите.' };
     } catch (e) {
       return { success: false, error: e instanceof ApiError ? e.message : 'Сервер недоступен' };
     }

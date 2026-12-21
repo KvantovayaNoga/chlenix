@@ -181,54 +181,104 @@ export async function sendEmail(to: string, subject: string, html: string, text?
     html,
     `--${boundary}--`,
   ].join('\r\n');
-  const message = headers + '\r\n\r\n' + body;
+  // Заголовки и тело — в UTF-8. SMTP передаёт команды ASCII (\r\n), а письмо
+  // целиком отдаётся одним буфером, поэтому кириллица в теме/теле допустима.
+  const rawMessage = headers + '\r\n\r\n' + body;
 
-  let socket: net.Socket | tls.TLSSocket = cfg.secure
-    ? tls.connect({ host: cfg.host, port: cfg.port, servername: cfg.host })
-    : createConnection({ host: cfg.host, port: cfg.port });
+  // Одна полная попытка отправки на текущем сокете (уже TLS-готовом)
+  const deliverOnce = async (sock: net.Socket | tls.TLSSocket): Promise<void> => {
+    const ehlo = await smtpSession(sock, [{ cmd: 'EHLO localhost', expect: 250 }]);
+    // 1) AUTH LOGIN (если заданы учётные данные). Сервер может объявлять
+    // несколько механизмов («AUTH PLAIN LOGIN») — ищем именно LOGIN.
+    if (cfg.user && cfg.pass) {
+      if (!/\bLOGIN\b/i.test(ehlo)) throw new Error('SMTP-сервер не поддерживает AUTH LOGIN');
+      await smtpSession(sock, [{ cmd: 'AUTH LOGIN', expect: 334 }]);
+      await smtpSession(sock, [{ cmd: Buffer.from(cfg.user, 'utf8').toString('base64'), expect: 334 }]);
+      await smtpSession(sock, [{ cmd: Buffer.from(cfg.pass, 'utf8').toString('base64'), expect: 235 }]);
+    }
+    // 2) конверт + данные. Отправитель должен совпадать с логином ящика —
+    // иначе Яндекс отклоняет письмо (553). Если From не задан явно — берём user.
+    const fromAddr = cfg.from || cfg.user || 'noreply@localhost';
+    await smtpSession(sock, [{ cmd: `MAIL FROM:<${fromAddr}>`, expect: 250 }]);
+    await smtpSession(sock, [{ cmd: `RCPT TO:<${to}>`, expect: [250, 251] }]);
+    await smtpSession(sock, [{ cmd: 'DATA', expect: 354 }]);
+    // Точка в одиночной строке экранируется (dot-stuffing)
+    await smtpSession(sock, [{ cmd: rawMessage.replace(/^\./gm, '..') + '\r\n.', expect: 250 }]);
+    await smtpSession(sock, [{ cmd: 'QUIT', expect: 221 }]).catch(() => undefined);
+  };
 
-  await new Promise<void>((resolve, reject) => {
-    const fail = (e: unknown) => { try { socket.destroy(); } catch {} reject(e instanceof Error ? e : new Error(String(e))); };
-    socket.once(cfg.secure ? 'secureConnect' : 'connect', async () => {
-      try {
-        const domain = 'chlenix';
-        // 1) приветствие сервера
-        await smtpSession(socket, [{ expect: 220 }]);
-        // 2) EHLO
-        await smtpSession(socket, [{ cmd: `EHLO ${domain}`, expect: 250 }]);
-        // 3) STARTTLS для незашифрованного соединения, если сервер поддерживает
-        if (!cfg.secure) {
-          const hello = await smtpSession(socket, [{ cmd: 'STARTTLS', expect: 220 }]);
-          void hello;
-          socket = await new Promise<tls.TLSSocket>((res, rej) => {
-            const ts = tls.connect({ socket, servername: cfg.host }, () => res(ts));
-            ts.once('error', rej);
-          });
-          await smtpSession(socket, [{ cmd: `EHLO ${domain}`, expect: 250 }]);
-        }
-        // 4) AUTH LOGIN (если заданы учётные данные)
-        if (cfg.user && cfg.pass) {
-          await smtpSession(socket, [{ cmd: 'AUTH LOGIN', expect: 334 }]);
-          await smtpSession(socket, [{ cmd: Buffer.from(cfg.user, 'utf8').toString('base64'), expect: 334 }]);
-          await smtpSession(socket, [{ cmd: Buffer.from(cfg.pass, 'utf8').toString('base64'), expect: 235 }]);
-        }
-        // 5) конверт + данные + завершение
-        await smtpSession(socket, [{ cmd: `MAIL FROM:<${cfg.from}>`, expect: 250 }]);
-        await smtpSession(socket, [{ cmd: `RCPT TO:<${to}>`, expect: 250 }]);
-        await smtpSession(socket, [{ cmd: 'DATA', expect: 354 }]);
-        // Точка в одиночной строке экранируется (dot-stuffing)
-        await smtpSession(socket, [{ cmd: message.replace(/^\./gm, '..') + '\r\n.', expect: 250 }]);
-        await smtpSession(socket, [{ cmd: 'QUIT', expect: 221 }]).catch(() => undefined);
-        try { socket.end(); } catch {}
-        resolve();
-      } catch (e) {
-        try { socket.destroy(); } catch {}
-        fail(e);
-      }
+  const openPlain = () =>
+    new Promise<net.Socket>((resolve, reject) => {
+      const s = createConnection({ host: cfg.host, port: cfg.port });
+      s.once('connect', () => resolve(s));
+      s.once('error', reject);
+      s.setTimeout(25_000, () => { s.destroy(); reject(new Error(`SMTP connect timeout (${cfg.host}:${cfg.port})`)); });
     });
-    socket.once('error', fail);
-    socket.setTimeout(25_000, () => fail(new Error('SMTP connect timeout')));
-  });
+
+  const upgradeTls = (sock: net.Socket, sni: string) =>
+    new Promise<tls.TLSSocket>((resolve, reject) => {
+      const ts = tls.connect({ socket: sock, servername: sni });
+      ts.once('secureConnect', () => resolve(ts));
+      ts.once('error', reject);
+      ts.setTimeout(25_000, () => { ts.destroy(); reject(new Error('SMTP TLS handshake timeout')); });
+    });
+
+  const run = async (): Promise<void> => {
+    let socket: net.Socket | tls.TLSSocket;
+    if (cfg.secure) {
+      // Порты 465/9440 — SMTPS (TLS сразу при подключении)
+      socket = await new Promise<tls.TLSSocket>((resolve, reject) => {
+        const ts = tls.connect({ host: cfg.host, port: cfg.port, servername: cfg.host });
+        ts.once('secureConnect', () => resolve(ts));
+        ts.once('error', reject);
+        ts.setTimeout(25_000, () => { ts.destroy(); reject(new Error(`SMTP TLS connect timeout (${cfg.host}:${cfg.port})`)); });
+      });
+    } else {
+      socket = await openPlain();
+    }
+    try {
+      // Приветствие сервера
+      await smtpSession(socket, [{ expect: 220 }]);
+      if (!cfg.secure) {
+        // STARTTLS: переход на шифрование внутри того же соединения.
+        // Яндекс на 587 требует обязательного TLS перед AUTH.
+        await smtpSession(socket, [{ cmd: `EHLO localhost`, expect: 250 }]);
+        await smtpSession(socket, [{ cmd: 'STARTTLS', expect: 220 }]);
+        socket = await upgradeTls(socket as net.Socket, cfg.host);
+      }
+      try {
+        await deliverOnce(socket);
+      } catch (e) {
+        // Сессия после ошибки «грязная» — переподключаемся заново (свежий TLS +
+        // EHLO) и повторяем доставку один раз. Это лечит гонку/разрыв
+        // соединения, из-за которого письма молча не уходили.
+        log.warn?.('SMTP: первая попытка не удалась, переподключаемся', String((e as Error)?.message ?? e));
+        try { (socket as any).destroy?.(); } catch {}
+        socket = cfg.secure
+          ? await new Promise<tls.TLSSocket>((resolve, reject) => {
+              const ts = tls.connect({ host: cfg.host, port: cfg.port, servername: cfg.host });
+              ts.once('secureConnect', () => resolve(ts));
+              ts.once('error', reject);
+              ts.setTimeout(25_000, () => { ts.destroy(); reject(new Error('SMTP reconnect timeout')); });
+            })
+          : await openPlain();
+        await smtpSession(socket, [{ expect: 220 }]);
+        if (!cfg.secure) {
+          const h = await smtpSession(socket, [{ cmd: 'EHLO localhost', expect: 250 }]);
+          if (!h.toUpperCase().includes('STARTTLS')) throw new Error('Сервер не поддерживает STARTTLS — включите SSL (порт 465)');
+          await smtpSession(socket, [{ cmd: 'STARTTLS', expect: 220 }]);
+          socket = await upgradeTls(socket as net.Socket, cfg.host);
+        }
+        await deliverOnce(socket);
+      }
+      try { (socket as net.Socket).end(); } catch {}
+    } catch (e) {
+      try { (socket as net.Socket).destroy(); } catch {}
+      throw e;
+    }
+  };
+
+  await run();
 }
 
 // Письмо-шаблон с кнопкой подтверждения
